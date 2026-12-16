@@ -1,0 +1,73 @@
+# agy-cli: Antigravity as a Hermes model provider
+
+A [Hermes Agent](https://github.com/NousResearch/hermes-agent) model-provider plugin that runs Google Antigravity through its CLI. Hermes starts `agy acp` for each request and talks to it over the Agent Client Protocol on stdin/stdout. The CLI's own login (`agy login`) supplies the account, so you need no API key.
+
+Works on Windows, Linux and macOS. Requires Hermes 1.0.0 or later.
+
+## Install
+
+1. Install the Antigravity CLI and sign in:
+
+   ```bash
+   agy login
+   agy models        # lists models when the login works
+   ```
+
+2. Install the plugin:
+
+   ```bash
+   hermes plugins install <owner>/hermes-agy-cli --enable
+   ```
+
+   Any Git URL works too (`https://…`, `git@…`, or `file:///path/to/clone` for a local copy). Update later with `hermes plugins update agy-cli`.
+
+3. Use it:
+
+   ```bash
+   hermes chat -q "hello" --provider agy-cli -m gemini-4-neon
+   hermes config set model.provider agy-cli      # make it the default
+   hermes config set model.default gemini-4-neon
+   ```
+
+Check routing with `-v`: a `Provider fallback:` line means another provider answered.
+
+## Models and reasoning effort
+
+The plugin offers the models your account advertises in `session/new`. With agy 1.5.31: `gemini-4-neon`, `gemini-4-carbon`, `gemini-4-hydrogen`, `gemini-pro-orchestrator-neon`, `gemini-pro-orchestrator`, `gemini-pro-orchestrator-argon`, `claude-opus-5-5`, `claude-sonnet-5-5`.
+
+Hermes' reasoning effort (`--reasoning`, `agent.reasoning_effort`) becomes agy's `thought_level`: `low`, `medium`, `high`, `xhigh` (`minimal` maps to `low`, `max` to `xhigh`). The combined ids from `agy models`, such as `gemini-4-neon-low`, also work; the suffix sets the effort.
+
+## Environment variables (optional)
+
+| Variable | Purpose |
+|---|---|
+| `HERMES_AGY_ACP_COMMAND` / `AGY_CLI_PATH` | Path to the `agy` binary |
+| `HERMES_AGY_ACP_ARGS` | Replaces the argv tail (default `acp`) |
+
+Set them where the Hermes backend runs (its `.env` or service environment). A shell export reaches only a Hermes process started from that shell.
+
+## Behavior
+
+- The agy child gets the real `HOME`, because agy finds its login through it (Windows Credential Manager, the Linux keyring or its config directory). Hermes provider and tool secrets are stripped from its environment, and `AGY_CLI_DISABLE_AUTO_UPDATE=true` stops self-updates mid-request.
+- Hermes tools travel as `<tool_call>` blocks. Hermes declines agy's permission requests for its own tools.
+- On finish, timeout or interrupt the plugin stops agy and every helper it started: `taskkill /T /F` on Windows, the process group (`SIGTERM`, then `SIGKILL`) on Linux and macOS.
+- Hermes receives the token usage agy reports for each prompt.
+
+## Name
+
+The community `antigravity-acp-provider` plugin owns the names `agy`, `agy-acp`, `antigravity` and `antigravity-acp`. This plugin registers `agy-cli` with no aliases, so both can coexist.
+
+## Development
+
+The tests drive the client against a scripted ACP agent (`tests/fake_agy.py`), so they need no agy login. They need Hermes' source on the import path:
+
+```bash
+git clone --depth 1 https://github.com/NousResearch/hermes-agent /tmp/hermes-src
+python3 -m venv /tmp/venv && /tmp/venv/bin/pip install -e /tmp/hermes-src
+HERMES_AGENT_SRC=/tmp/hermes-src /tmp/venv/bin/python -m unittest discover -s tests -v
+hermes plugins validate .
+```
+
+## License
+
+MIT
