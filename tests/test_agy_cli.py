@@ -80,6 +80,27 @@ class PureHelpers(unittest.TestCase):
         self.assertEqual([m.normalize_effort(e) for e in ("none", "minimal", "low", "high", "max", "", "weird")],
                          [None, "low", "low", "high", "xhigh", None, None])
 
+    def test_merge_part_usage_reports_final_context_and_summed_output(self):
+        parts = [
+            {"inputTokens": 100, "outputTokens": 7, "cachedReadTokens": 0, "cachedWriteTokens": 20, "thoughtTokens": 3, "totalTokens": 107},
+            {"inputTokens": 210, "outputTokens": 9, "cachedReadTokens": 100, "cachedWriteTokens": 10, "thoughtTokens": 4, "totalTokens": 219},
+            {"inputTokens": 320, "outputTokens": 15, "cachedReadTokens": 210, "cachedWriteTokens": 0, "thoughtTokens": 5, "totalTokens": 335},
+        ]
+        merged = m._merge_part_usage(parts)
+        self.assertEqual(merged, {
+            "inputTokens": 320, "cachedReadTokens": 210, "cachedWriteTokens": 0,
+            "outputTokens": 31, "thoughtTokens": 12, "totalTokens": 351,
+        })
+        # Missing final usage falls back to the last part that reported inputTokens.
+        fallback = m._merge_part_usage([parts[0], parts[1], None, {"outputTokens": 5}])
+        self.assertEqual(fallback["inputTokens"], 210)
+        self.assertEqual(fallback["cachedReadTokens"], 100)
+        self.assertEqual(fallback["outputTokens"], 21)
+        self.assertEqual(fallback["totalTokens"], 231)
+        # Bools and non-finite numbers are ignored; empty input returns {}.
+        self.assertEqual(m._merge_part_usage([None, "bad"]), {})
+        self.assertEqual(m._merge_part_usage([{"inputTokens": True, "outputTokens": float("inf")}]), {})
+
 
 class AgainstFakeAgent(unittest.TestCase):
     def setUp(self):
@@ -205,7 +226,11 @@ class AgainstFakeAgent(unittest.TestCase):
         self.assertLess(joined.index("START-WORD"), joined.index("filler 750 "))
         self.assertLess(joined.index("filler 750 "), joined.index("END-WORD"))
         self.assertEqual(completion.usage.prompt_tokens, 100 * len(prompts))
+        self.assertEqual(completion.usage.prompt_tokens_details.cached_tokens, 100 * (len(prompts) - 1))
+        self.assertLessEqual(completion.usage.prompt_tokens_details.cached_tokens, completion.usage.prompt_tokens)
         self.assertEqual(completion.usage.completion_tokens, 7 * len(prompts))
+        self.assertEqual(completion.usage.completion_tokens_details.reasoning_tokens, 3 * len(prompts))
+        self.assertEqual(completion.usage.total_tokens, 100 * len(prompts) + 7 * len(prompts))
 
     def test_helper_processes_die_with_the_turn(self):
         self._ask(model="gemini-4-neon")

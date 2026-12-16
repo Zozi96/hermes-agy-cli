@@ -26,6 +26,7 @@ from __future__ import annotations
 import contextlib
 import contextvars
 import logging
+import math
 import os
 import re
 import shutil
@@ -139,14 +140,19 @@ def model_selection(session: dict[str, Any], model: str | None) -> tuple[tuple[s
     return ("session/set_model", {"sessionId": session_id, "modelId": text}), None, text
 
 
+def _token_count(value: Any) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        return None
+    return int(value)
+
+
 def _usage(raw: Any) -> Any:
     from types import SimpleNamespace
 
     raw = raw if isinstance(raw, dict) else {}
 
     def count(key: str) -> int:
-        value = raw.get(key)
-        return int(value) if isinstance(value, (int, float)) else 0
+        return _token_count(raw.get(key)) or 0
 
     prompt, output = count("inputTokens"), count("outputTokens")
     return SimpleNamespace(
@@ -159,13 +165,31 @@ def _usage(raw: Any) -> Any:
     )
 
 
-def _sum_usage(raws: list[Any]) -> dict[str, int]:
-    total: dict[str, int] = {}
-    for raw in raws:
-        for key, value in (raw if isinstance(raw, dict) else {}).items():
-            if isinstance(value, (int, float)):
-                total[key] = total.get(key, 0) + int(value)
-    return total
+def _merge_part_usage(raws: list[Any]) -> dict[str, int]:
+    """Combine usage across multipart ``session/prompt`` calls in one agy session.
+
+    Each part carries the full accumulated session context up to that point, so prompt-side
+    counts come from the last part that reported ``inputTokens`` (avoiding quadratic inflation
+    that triggers premature Hermes compression and keeping ``cachedReadTokens <= inputTokens``).
+    Output and reasoning tokens are generated per call and summed across parts.
+    """
+    dicts = [raw for raw in raws if isinstance(raw, dict)]
+    if not dicts:
+        return {}
+    prompt_source = next((raw for raw in reversed(dicts) if _token_count(raw.get("inputTokens")) is not None), dicts[-1])
+    merged: dict[str, int] = {}
+    for key in ("inputTokens", "cachedReadTokens", "cachedWriteTokens"):
+        if (value := _token_count(prompt_source.get(key))) is not None:
+            merged[key] = value
+    for key in ("outputTokens", "thoughtTokens"):
+        values = [v for raw in dicts if (v := _token_count(raw.get(key))) is not None]
+        if values:
+            merged[key] = sum(values)
+    if "inputTokens" in merged or "outputTokens" in merged:
+        merged["totalTokens"] = merged.get("inputTokens", 0) + merged.get("outputTokens", 0)
+    elif (value := _token_count(prompt_source.get("totalTokens"))) is not None:
+        merged["totalTokens"] = value
+    return merged
 
 
 # ── long prompts ──────────────────────────────────────────────────────────
@@ -415,7 +439,7 @@ class AgyACPClient(ACPClient):
                              text_parts=text_parts, reasoning_parts=reasoning_parts)
             turn.result = dict(result) if isinstance(result, dict) else {}
             if usages:
-                turn.result["usage"] = _sum_usage([*usages, turn.result.get("usage")])
+                turn.result["usage"] = _merge_part_usage([*usages, turn.result.get("usage")])
             return "".join(text_parts), "".join(reasoning_parts)
 
     def _create_chat_completion(self, *, stream: bool = False, **kwargs: Any) -> Any:

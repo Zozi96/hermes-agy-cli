@@ -16,7 +16,7 @@ import subprocess
 import sys
 import time
 
-state = {"model": "gemini-4-neon", "thought_level": "high"}
+state = {"model": "gemini-4-neon", "thought_level": "high", "prompts": 0}
 
 
 def send(message):
@@ -45,11 +45,13 @@ for line in sys.stdin:
     if method == "initialize":
         send({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1, "agentCapabilities": {}}})
     elif method == "session/new":
+        state["prompts"] = 0
         send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "s1", "configOptions": options()}})
     elif method == "session/set_config_option":
         state[params["configId"]] = params["value"]
         send({"jsonrpc": "2.0", "id": mid, "result": {"configOptions": options()}})
     elif method == "session/prompt":
+        state["prompts"] += 1
         if os.environ.get("FAKE_AGY_HANG") == "1":
             time.sleep(600)
         text = params["prompt"][0]["text"]
@@ -80,8 +82,10 @@ for line in sys.stdin:
         send({"jsonrpc": "2.0", "method": "session/update",
               "params": {"sessionId": "s1", "update": {"sessionUpdate": "agent_message_chunk",
                                                      "content": {"type": "text", "text": reply}}}})
+        turn = max(1, state["prompts"])
         send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn", "usage": {
-            "inputTokens": 100, "outputTokens": 7, "cachedReadTokens": 40, "cachedWriteTokens": 0,
-            "thoughtTokens": 3, "totalTokens": 107}}})
+            "inputTokens": 100 * turn, "outputTokens": 7,
+            "cachedReadTokens": 40 if turn == 1 else 100 * (turn - 1),
+            "cachedWriteTokens": 0, "thoughtTokens": 3, "totalTokens": 100 * turn + 7}}})
     elif mid is not None:
         send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": f"unknown {method}"}})
