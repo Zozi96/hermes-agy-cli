@@ -667,6 +667,19 @@ class AccountUsageAndStreamingDecision(unittest.TestCase):
         self.assertFalse(_should_stream(agent))
 
 
+class ReplacesGoogleAIUltra(unittest.TestCase):
+    def test_ultra_ids_resolve_to_agy_cli_and_take_the_picker_slot(self):
+        module = profile_module()
+        import providers
+
+        home = self.enterContext(tempfile.TemporaryDirectory())  # no home plugins (e.g. `google`) in play
+        with mock.patch.dict(os.environ, {"HERMES_HOME": home}):
+            for name in ("agy-cli", "google-ai-ultra", "google-account", "solstice", "solstice-oauth"):
+                with self.subTest(name=name):
+                    self.assertIs(providers.get_provider_profile(name), module.agy_cli)
+        self.assertEqual(module.agy_cli.picker_after, "huggingface")
+
+
 
 if __name__ == "__main__":
     unittest.main()

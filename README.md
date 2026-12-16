@@ -71,7 +71,9 @@ Set them where the Hermes backend runs (its `.env` or service environment). A sh
 
 ## Name
 
-The community `antigravity-acp-provider` plugin owns the names `agy`, `agy-acp`, `antigravity` and `antigravity-acp`. This plugin registers `agy-cli` with no aliases, so both can coexist.
+The community `antigravity-acp-provider` plugin owns the names `agy`, `agy-acp`, `antigravity` and `antigravity-acp`. This plugin registers `agy-cli`, so both can coexist.
+
+`agy-cli` replaces the Google AI Ultra plan provider of the official `google` plugin. It claims that provider's ids (`google-ai-ultra`, `google-account`, `solstice`, `solstice-oauth`) as aliases and takes its place in the provider picker, so a config or route that names one of them runs through agy. Disable the `google` plugin (`hermes plugins disable google`), because Hermes loads it after `agy-cli` and it would list its own Google AI Ultra row again. Disabling it also removes the `gemini` (Gemini API key) provider.
 
 ## Development
 
