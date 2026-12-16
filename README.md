@@ -50,7 +50,7 @@ Set them where the Hermes backend runs (its `.env` or service environment). A sh
 ## Behavior
 
 - The agy child gets the real `HOME`, because agy finds its login through it (Windows Credential Manager, the Linux keyring or its config directory). Hermes provider and tool secrets are stripped from its environment, and `AGY_CLI_DISABLE_AUTO_UPDATE=true` stops self-updates mid-request.
-- Hermes tools travel as `<tool_call>` blocks. Hermes declines agy's permission requests for its own tools.
+- Hermes tools travel as `<tool_call>` blocks. Inside these tags the plugin asks agy for `function.arguments` as a JSON object to avoid double escaping and retries. Untagged calls still require a JSON string. For `execute_code`, the plugin suggests a separate `print()` for blank lines. Hermes declines agy's permission requests for its own tools.
 - On finish, timeout or interrupt the plugin stops agy and every helper it started: `taskkill /T /F` on Windows, the process group (`SIGTERM`, then `SIGKILL`) on Linux and macOS.
 - Hermes receives the token usage agy reports for each prompt.
 - agy keeps only the first ~191 KB of a single prompt and replaces the rest with `<truncated N bytes>`, which drops the newest messages of a long conversation. Prompts over 160 KB therefore go out as consecutive messages in the same agy session: each early part asks the model to reply `ACK`, and the last part asks it to answer the whole request. Each extra part costs one short model call; the reported usage is the sum.

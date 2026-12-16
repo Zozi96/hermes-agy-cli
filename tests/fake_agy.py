@@ -69,6 +69,14 @@ for line in sys.stdin:
         if "CALL_TOOL" in text:
             call = {"id": "call_1", "type": "function", "function": {"name": "skills_list", "arguments": "{}"}}
             reply = f"<tool_call>{json.dumps(call)}</tool_call>"
+        elif "CALL_CODE" in text or "BARE_CODE" in text:
+            args = {"code": "print('\\nResults:')\nprint(42)"}
+            call = {"id": "call_2", "type": "function", "function": {"name": "execute_code", "arguments": args}}
+            if "BARE_CODE" in text:
+                call["function"]["arguments"] = json.dumps(args)
+                reply = json.dumps(call)
+            else:
+                reply = f"<tool_call>{json.dumps(call)}</tool_call>"
         send({"jsonrpc": "2.0", "method": "session/update",
               "params": {"sessionId": "s1", "update": {"sessionUpdate": "agent_message_chunk",
                                                      "content": {"type": "text", "text": reply}}}})

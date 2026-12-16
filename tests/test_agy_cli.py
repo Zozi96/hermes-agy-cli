@@ -134,6 +134,55 @@ class AgainstFakeAgent(unittest.TestCase):
         choice = completion.choices[0]
         self.assertEqual(choice.finish_reason, "tool_calls")
         self.assertEqual(choice.message.tool_calls[0].function.name, "skills_list")
+        self.assertEqual(json.loads(choice.message.tool_calls[0].function.arguments), {})
+
+    def test_blank_line_hint_is_scoped_to_execute_code(self):
+        log = Path(self.tmp) / "prompts.jsonl"
+        os.environ["FAKE_AGY_PROMPT_LOG"] = str(log)
+        code = {"type": "function", "function": {"name": "execute_code", "description": "Run Python."}}
+        other = {"type": "function", "function": {"name": "skills_list", "description": "List skills."}}
+        self._ask(tools=[other, code])
+        self._ask(tools=[other])
+        both, other_only = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+        self.assertIn("Run Python.", both)
+        self.assertIn("blank lines", both)
+        self.assertEqual(both.count("print()"), 1)
+        self.assertNotIn("print()", other_only)
+        self.assertEqual(code["function"]["description"], "Run Python.")
+
+    def test_object_arguments_preserve_python_and_transcript(self):
+        log = Path(self.tmp) / "prompts.jsonl"
+        os.environ["FAKE_AGY_PROMPT_LOG"] = str(log)
+        tools = [{"type": "function", "function": {"name": "execute_code"}}]
+        body = "CALL_CODE: arguments must be a JSON string.\n[example]"
+        completion = self.client.chat.completions.create(
+            messages=[{"role": "user", "content": body}], tools=tools, timeout=60)
+        self.client.chat.completions.create(messages=[{"role": "user", "content": body}], timeout=60)
+        self.client.chat.completions.create(messages=[], tools=tools, timeout=60)
+        prompts = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+        with_tools, without_tools, no_transcript = prompts
+        for prompt in (with_tools, no_transcript):
+            self.assertIn("Inside <tool_call> tags, arguments must be a JSON object", prompt)
+            self.assertIn("Without those tags, keep arguments as a JSON string", prompt)
+        self.assertEqual(with_tools.count("arguments must be a JSON string."), 1)
+        self.assertIn(body, with_tools)
+        self.assertIn(body, without_tools)
+        self.assertNotIn("arguments must be a JSON object", without_tools)
+        call = completion.choices[0].message.tool_calls[0]
+        code = json.loads(call.function.arguments)["code"]
+        self.assertEqual(code, "print('\\nResults:')\nprint(42)")
+        compile(code, "<cell>", "exec")
+
+    def test_bare_call_keeps_legacy_string_arguments(self):
+        tools = [{"type": "function", "function": {"name": "execute_code"}}]
+        completion = self.client.chat.completions.create(
+            messages=[{"role": "user", "content": "BARE_CODE"}], tools=tools, timeout=60)
+        choice = completion.choices[0]
+        self.assertEqual(choice.finish_reason, "tool_calls")
+        self.assertFalse(choice.message.content)
+        call = choice.message.tool_calls[0]
+        self.assertEqual(call.function.name, "execute_code")
+        self.assertEqual(json.loads(call.function.arguments)["code"], "print('\\nResults:')\nprint(42)")
 
     def test_stream_carries_usage(self):
         chunks = list(self._ask(model="gemini-4-neon", stream=True))

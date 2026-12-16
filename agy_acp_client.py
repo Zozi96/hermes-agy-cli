@@ -228,6 +228,16 @@ def _part_header(index: int, count: int) -> str:
             f"Treat parts 1-{count} as one message and respond to it now.]\n")
 
 
+def _with_execute_code_hint(tool: dict[str, Any]) -> dict[str, Any]:
+    fn = tool.get("function") if isinstance(tool, dict) else None
+    if not isinstance(fn, dict) or str(fn.get("name", "")).strip() != "execute_code":
+        return tool
+    # A newline escape can turn into a literal line break when the model writes Python inside JSON.
+    hint = "For blank lines in Python output, use print() on its own line instead of a newline escape in a string."
+    description = fn.get("description") or ""
+    return {**tool, "function": {**fn, "description": f"{description} {hint}".strip()}}
+
+
 # ── process environment ───────────────────────────────────────────────────
 def hide_window_flags() -> int:
     """Hide the console a Windows child would flash; 0 (required) everywhere else."""
@@ -356,6 +366,13 @@ class AgyACPClient(ACPClient):
                     for o in (option.get("options") or []) if isinstance(o, dict) and o.get("value")]
 
     def _run_prompt(self, prompt_text: str, *, timeout_seconds: float, model: str | None = None) -> tuple[str, str]:
+        # Only the tagged ACP parser supports nested objects; bare JSON needs string arguments.
+        header, separator, transcript = prompt_text.partition("\n\nConversation transcript:")
+        header = header.replace(
+            "arguments must be a JSON string.\n[",
+            "Inside <tool_call> tags, arguments must be a JSON object. "
+            "Without those tags, keep arguments as a JSON string.\n[", 1)
+        prompt_text = header + separator + transcript
         turn = _TURN.get() or _Turn()
         with self._session(timeout_seconds) as (session, request):
             session_id = str(session.get("sessionId") or "").strip()
@@ -402,6 +419,8 @@ class AgyACPClient(ACPClient):
             return "".join(text_parts), "".join(reasoning_parts)
 
     def _create_chat_completion(self, *, stream: bool = False, **kwargs: Any) -> Any:
+        if tools := kwargs.get("tools"):
+            kwargs["tools"] = [_with_execute_code_hint(tool) for tool in tools]
         turn = _Turn(effort=normalize_effort(kwargs.pop("reasoning_effort", None)))
         token = _TURN.set(turn)
         try:
