@@ -43,7 +43,9 @@ Hermes' reasoning effort (`--reasoning`, `agent.reasoning_effort`, `/reasoning l
 
 ## Quota and account status
 
-`/usage` and `/status` read quota only when you ask for them: the plugin runs `agy usage --json` (agy 1.5.22 or later) and never polls in the background. For the current `Gemini Models` and `Claude and GPT models` groups it shows up to four windows: weekly first and 5-hour second for each group, with the reset time when agy supplies one. These plan windows are separate from token totals: they are not inferred from usage events, never added to Hermes' prompt/completion token counts, and not synthesized as a static quota gauge for the status bar.
+In Hermes Desktop, open the model selector in a new chat. Next to **Antigravity (agy CLI)**, the percentage and mini bar show the **Gemini weekly limit remaining**, even if you choose a Claude model. Hover or click for the used and remaining percentages and the reset time, when available. In an active Antigravity chat, Hermes can hide the indicator; open the selector in a new chat to check it. A missing Gemini weekly limit never falls back to a different quota.
+
+The current Hermes persistent display also shows just this limit in `/usage` and `/status`. For the weekly and 5-hour limits for both Gemini and Claude/GPT, run `agy usage` or `hermes usage --provider agy-cli --json`. These are separate limits, not shares of one allowance. The plugin reads `agy usage --json` (agy 1.5.22 or later) on demand, without background polling or model inference.
 
 ## Hermes tools, forms and streaming
 

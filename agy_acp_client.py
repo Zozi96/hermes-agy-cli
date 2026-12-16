@@ -527,6 +527,7 @@ def fetch_agy_usage(provider: str) -> Any | None:
     from agent.account_usage import AccountUsageWindow
 
     windows: list[Any] = []
+    primary = None
     for group in groups:
         if not isinstance(group, dict) or not (group_name := _safe_group_name(group.get("name"))):
             continue
@@ -540,15 +541,25 @@ def fetch_agy_usage(provider: str) -> Any | None:
             fraction = bucket.get("remaining_fraction")
             if type(fraction) not in (int, float) or not 0 <= fraction <= 1:
                 continue
-            windows.append(AccountUsageWindow(
+            window = AccountUsageWindow(
                 label=f"{group_name} - {label}", used_percent=round((1 - float(fraction)) * 100, 8),
-                reset_at=_aware_reset(bucket.get("reset_time")), scope="model"))
+                reset_at=_aware_reset(bucket.get("reset_time")), scope="model")
+            # Hermes shows windows[0]; require the Gemini group and check the bucket id when supplied.
+            if (primary is None and window_name == "weekly" and group_name.casefold() == "gemini models"
+                    and bucket.get("id") in (None, "gemini-weekly")):
+                primary = window
+            else:
+                windows.append(window)
+    if primary is not None:
+        windows.insert(0, primary)
     if not windows:
         return None
     from agent.account_usage import AccountUsageSnapshot
 
-    return AccountUsageSnapshot(provider=provider, source="agy usage", title="Antigravity",
-                                fetched_at=datetime.now(timezone.utc), windows=tuple(windows))
+    return AccountUsageSnapshot(
+        provider=provider, source="agy usage", title="Antigravity",
+        fetched_at=datetime.now(timezone.utc), windows=tuple(windows),
+        unavailable_reason=None if primary is not None else "Gemini weekly limit unavailable")
 
 
 def kill_process_tree(proc: subprocess.Popen) -> None:

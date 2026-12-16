@@ -18,7 +18,7 @@ import tempfile
 import threading
 import time
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -526,10 +526,12 @@ class AgainstFakeAgent(unittest.TestCase):
 class AccountUsageAndStreamingDecision(unittest.TestCase):
     @staticmethod
     def usage_payload():
+        reset = (datetime.now(timezone.utc) + timedelta(days=2)).replace(microsecond=0)
         return {"status": "SUCCESS", "command": {"name": "usage", "data": {"groups": [
             {"name": "Gemini Models", "buckets": [
                 {"window": "5h", "remaining_fraction": 0, "reset_time": "not-a-date"},
-                {"window": "weekly", "remaining_fraction": 0.75, "reset_time": "2026-12-20T10:00:00Z"},
+                {"window": "weekly", "remaining_fraction": 0.75,
+                 "reset_time": reset.isoformat().replace("+00:00", "Z")},
                 {"window": "monthly", "remaining_fraction": 0.5}]},
             {"name": "\x1b[31mClaude and GPT models\x1b[0m", "buckets": [
                 {"window": "5h", "remaining_fraction": 0.25},
@@ -546,7 +548,8 @@ class AccountUsageAndStreamingDecision(unittest.TestCase):
         from agent.account_usage import account_limit_lines
         from hermes_cli.status_report import account_usage_status_lines
 
-        run_result = SimpleNamespace(stdout=json.dumps(self.usage_payload()))
+        payload = self.usage_payload()
+        run_result = SimpleNamespace(stdout=json.dumps(payload))
         with mock.patch.object(m.shutil, "which", return_value="/synthetic/agy.cmd"), \
                 mock.patch.object(m.subprocess, "run", return_value=run_result):
             snapshot = m.fetch_agy_usage("agy-cli")
@@ -555,7 +558,8 @@ class AccountUsageAndStreamingDecision(unittest.TestCase):
             "Claude and GPT models - Weekly", "Claude and GPT models - 5h"])
         self.assertEqual([w.scope for w in snapshot.windows], ["model"] * 4)
         self.assertEqual([w.used_percent for w in snapshot.windows], [25.0, 100.0, 0.0, 75.0])
-        self.assertEqual(snapshot.windows[0].reset_at, datetime(2026, 12, 20, 10, tzinfo=timezone.utc))
+        self.assertEqual(snapshot.windows[0].reset_at, datetime.fromisoformat(
+            payload["command"]["data"]["groups"][0]["buckets"][1]["reset_time"]))
         self.assertIsNone(snapshot.windows[1].reset_at)
         with mock.patch.object(m.shutil, "which", return_value="/synthetic/agy.cmd"), \
                 mock.patch.object(m.subprocess, "run", return_value=run_result) as run:
@@ -564,19 +568,76 @@ class AccountUsageAndStreamingDecision(unittest.TestCase):
         self.assertGreaterEqual(run.call_count, 2)
         command = run.call_args.args[0]
         self.assertEqual(command, ["/synthetic/agy.cmd", "usage", "--json"])
-        joined = "\n".join(usage_lines)
-        self.assertIn("Antigravity", joined)
-        self.assertIn("Provider: agy-cli", joined)
-        self.assertLess(joined.index("Gemini Models - Weekly"), joined.index("Gemini Models - 5h"))
-        self.assertIn("Gemini Models - Weekly: 75% remaining (25% used)", joined)
-        self.assertIn("Gemini Models - 5h: 0% remaining (100% used)", joined)
-        self.assertIn("Claude and GPT models - Weekly: 100% remaining (0% used)", joined)
-        self.assertIn("Claude and GPT models - 5h: 25% remaining (75% used)", joined)
-        self.assertIn("resets ", joined)
-        self.assertNotIn("\x1b", joined)
-        self.assertNotIn("bad -", joined)
+        self.assertIn("Antigravity - Gemini weekly limit: 25.0% used (75.0% remaining)", usage_lines)
+        self.assertIn("[#####---------------]", usage_lines)
+        self.assertTrue(any(line.startswith("Resets ") for line in usage_lines))
+        self.assertNotIn("Claude", "\n".join(usage_lines))
         self.assertEqual(status_lines[0], "")
-        self.assertIn("Gemini Models - Weekly", "\n".join(status_lines))
+        self.assertEqual(status_lines[1:3], usage_lines[:2])
+
+    def picker_usage(self, payload):
+        profile = profile_module().agy_cli
+        from hermes_cli import inventory
+        from hermes_cli.model_picker_usage import on_demand_usage_payload
+
+        rows = [{"slug": profile.name, "authenticated": True}]
+        with mock.patch("providers.list_providers", return_value=[profile]), \
+                mock.patch("hermes_cli.auth.read_credential_pool", return_value={}), \
+                mock.patch("hermes_cli.models._provider_has_credentials", return_value=True), \
+                mock.patch.object(m.shutil, "which", return_value="/synthetic/agy"), \
+                mock.patch.object(m.subprocess, "run", return_value=SimpleNamespace(stdout=json.dumps(payload))) as run:
+            inventory._apply_usage(rows)
+            run.assert_not_called()
+            self.assertTrue(rows[0]["usage"]["on_demand"])
+            self.assertEqual(rows[0]["usage"]["display_mode"], "persistent")
+            row, = on_demand_usage_payload()["providers"]
+            run.assert_called_once()
+        self.assertEqual(row["slug"], profile.name)
+        return row["usage"]
+
+    def test_desktop_picker_uses_gemini_weekly_even_when_other_limits_are_lower_or_first(self):
+        payload = self.usage_payload()
+        groups = payload["command"]["data"]["groups"]
+        bucket = groups[0]["buckets"][1]
+        bucket.update(id="gemini-weekly", remaining_fraction=0.263)
+        groups[0], groups[1] = groups[1], groups[0]
+        usage = self.picker_usage(payload)
+        self.assertFalse(usage["unavailable"])
+        self.assertEqual(usage["display_mode"], "persistent")
+        self.assertEqual(usage["precision"], 1)
+        self.assertEqual(usage["summary_label"], "Antigravity - Gemini weekly limit")
+        self.assertEqual(usage["model_shares"], [])
+        self.assertEqual(len(usage["windows"]), 4)
+        self.assertEqual(usage["windows"][0], {
+            "label": "Gemini Models - Weekly", "scope": "model", "used_percent": 73.7,
+            "resets_at": datetime.fromisoformat(bucket["reset_time"]).isoformat()})
+
+    def test_desktop_picker_never_substitutes_another_limit_for_gemini_weekly(self):
+        for replacement in ({"id": "different-weekly"}, {"remaining_fraction": True}, {"window": "monthly"}):
+            with self.subTest(replacement=replacement):
+                payload = self.usage_payload()
+                payload["command"]["data"]["groups"][0]["buckets"][1].update(replacement)
+                usage = self.picker_usage(payload)
+                self.assertTrue(usage["unavailable"])
+                self.assertFalse(usage.get("windows"))
+
+    def test_missing_gemini_weekly_keeps_other_windows_only_in_json(self):
+        profile_module()
+        from agent.account_usage import account_limit_lines, fetch_account_usage
+        from hermes_cli.subcommands.usage import usage_snapshot_document
+
+        payload = self.usage_payload()
+        groups = payload["command"]["data"]["groups"]
+        groups[0]["buckets"].pop(1)
+        groups[1]["buckets"][1]["id"] = "gemini-weekly"  # Contradicts its Claude/GPT group.
+        with mock.patch.object(m.shutil, "which", return_value="/synthetic/agy"), \
+                mock.patch.object(m.subprocess, "run", return_value=SimpleNamespace(stdout=json.dumps(payload))):
+            document = usage_snapshot_document(fetch_account_usage("agy-cli"))
+            self.assertEqual(account_limit_lines("agy-cli"), ["Usage temporarily unavailable"])
+        self.assertEqual(document["title"], "Antigravity")
+        self.assertTrue(document["unavailable_reason"])
+        self.assertEqual([w["label"] for w in document["windows"]], [
+            "Gemini Models - 5h", "Claude and GPT models - Weekly", "Claude and GPT models - 5h"])
 
     def test_usage_fetch_fails_open_without_a_snapshot(self):
         bad_json = SimpleNamespace(stdout="not json")

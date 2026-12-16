@@ -69,7 +69,8 @@ class AgyACPProfile(ProviderProfile):
         return agy_setup_status(**kwargs)
 
     def account_usage_policy(self):
-        return {"fetch_mode": "on_demand", "show_in_status": True}
+        return {"fetch_mode": "on_demand", "display_mode": "persistent", "show_in_status": True,
+                "summary_label": "Antigravity - Gemini weekly limit"}
 
     def fetch_account_usage(self, *, api_key=None, base_url=None):
         from .agy_acp_client import fetch_agy_usage
