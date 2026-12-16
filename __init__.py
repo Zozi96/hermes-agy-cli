@@ -112,17 +112,12 @@ class AgyACPProfile(ProviderProfile):
 
 
 _CAN_STREAM = hasattr(ProviderProfile, "supports_streaming")
-# Takes over the Google AI Ultra plan profile of the official `google` plugin: its ids resolve here
-# and this row takes its place in the provider picker. Disable that plugin, or its later registration
-# lists a second Google AI Ultra row.
-_ULTRA_ALIASES = ("google-ai-ultra", "google-account", "solstice", "solstice-oauth")
-_ULTRA_PICKER_SLOT = {"picker_after": "huggingface"} if hasattr(ProviderProfile, "picker_after") else {}
 
 agy_cli = AgyACPProfile(
     # "agy", "agy-acp" and "antigravity-acp" are taken by the community antigravity-acp-provider
-    # plugin; a unique name avoids being shadowed by it.
+    # plugin; a unique name with no aliases avoids being shadowed by it.
     name="agy-cli",
-    aliases=_ULTRA_ALIASES,
+    aliases=(),
     display_name="Antigravity (agy CLI)",
     description="Google Antigravity via the signed-in agy CLI (ACP subprocess, no API key)",
     api_mode="chat_completions",
@@ -137,7 +132,6 @@ agy_cli = AgyACPProfile(
     login_args=("login",),
     fallback_models=_FAMILIES,
     **({"supports_streaming": True} if _CAN_STREAM else {}),
-    **_ULTRA_PICKER_SLOT,
 )
 
 register_provider(agy_cli)
