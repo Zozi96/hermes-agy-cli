@@ -40,6 +40,7 @@ class AgyACPProfile(ProviderProfile):
 
         # Forward command/args only when the caller resolved them, so the env overrides still apply.
         forwarded = {k: v for k, v in client_kwargs.items() if k not in ("command", "args")}
+        forwarded.setdefault("base_url", self.base_url)
         if isinstance(command := client_kwargs.get("command"), str) and command.strip():
             forwarded["command"] = command.strip()
         if args := client_kwargs.get("args"):
@@ -67,6 +68,14 @@ class AgyACPProfile(ProviderProfile):
 
         return agy_setup_status(**kwargs)
 
+    def account_usage_policy(self):
+        return {"fetch_mode": "on_demand", "show_in_status": True}
+
+    def fetch_account_usage(self, *, api_key=None, base_url=None):
+        from .agy_acp_client import fetch_agy_usage
+
+        return fetch_agy_usage(self.name)
+
     def missing_command_hint(self) -> str | None:
         return "Install the Antigravity CLI (agy) from https://antigravity.google or set HERMES_AGY_ACP_COMMAND."
 
@@ -80,7 +89,7 @@ class AgyACPProfile(ProviderProfile):
             creds = resolve_external_process_provider_credentials(self.name)
         except Exception:  # older/newer Hermes without this helper: the client resolves the binary itself
             return self.create_client()
-        if not str(creds.get("base_url") or "").startswith("acp://"):
+        if not str(creds.get("base_url") or "").startswith(("process://", "acp://")):
             return None
         return self.create_client(api_key=creds.get("api_key"), base_url=creds.get("base_url"),
                                   command=creds.get("command"), args=creds.get("args"))
@@ -101,6 +110,8 @@ class AgyACPProfile(ProviderProfile):
             return None
 
 
+_CAN_STREAM = hasattr(ProviderProfile, "supports_streaming")
+
 agy_cli = AgyACPProfile(
     # "agy", "agy-acp" and "antigravity-acp" are taken by the community antigravity-acp-provider
     # plugin; a unique name with no aliases avoids being shadowed by it.
@@ -110,7 +121,7 @@ agy_cli = AgyACPProfile(
     description="Google Antigravity via the signed-in agy CLI (ACP subprocess, no API key)",
     api_mode="chat_completions",
     env_vars=(),
-    base_url="acp://agy",
+    base_url="process://agy-cli" if _CAN_STREAM else "acp://agy",
     auth_type="external_process",
     supports_health_check=False,
     process_command="agy",
@@ -119,6 +130,7 @@ agy_cli = AgyACPProfile(
     process_args_env_var="HERMES_AGY_ACP_ARGS",
     login_args=("login",),
     fallback_models=_FAMILIES,
+    **({"supports_streaming": True} if _CAN_STREAM else {}),
 )
 
 register_provider(agy_cli)

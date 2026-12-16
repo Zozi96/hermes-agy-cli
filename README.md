@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/logo.png" alt="Hermes Antigravity CLI plugin" width="320">
+</p>
+
 # agy-cli: Antigravity as a Hermes model provider
 
 A [Hermes Agent](https://github.com/NousResearch/hermes-agent) model-provider plugin that runs Google Antigravity through its CLI. Hermes starts `agy acp` for each request and talks to it over the Agent Client Protocol on stdin/stdout. The CLI's own login (`agy login`) supplies the account, so you need no API key.
@@ -35,7 +39,17 @@ Check routing with `-v`: a `Provider fallback:` line means another provider answ
 
 The plugin offers the models your account advertises in `session/new`. With agy 1.5.31: `gemini-4-neon`, `gemini-4-carbon`, `gemini-4-hydrogen`, `gemini-pro-orchestrator-neon`, `gemini-pro-orchestrator`, `gemini-pro-orchestrator-argon`, `claude-opus-5-5`, `claude-sonnet-5-5`.
 
-Hermes' reasoning effort (`--reasoning`, `agent.reasoning_effort`) becomes agy's `thought_level`: `low`, `medium`, `high`, `xhigh` (`minimal` maps to `low`, `max` to `xhigh`). The combined ids from `agy models`, such as `gemini-4-neon-low`, also work; the suffix sets the effort.
+Hermes' reasoning effort (`--reasoning`, `agent.reasoning_effort`, `/reasoning low|medium|high|xhigh`) becomes agy's `thought_level` (`minimal` maps to `low`, `max` to `xhigh`). The combined ids from `agy models`, such as `gemini-4-neon-low`, also work; the suffix sets the effort. Effort is independent of transcript display: `/reasoning show` and `/reasoning hide` only control whether Hermes shows the client-visible reasoning summaries agy streams; they do not change `thought_level`.
+
+## Quota and account status
+
+`/usage` and `/status` read quota only when you ask for them: the plugin runs `agy usage --json` (agy 1.5.22 or later) and never polls in the background. For the current `Gemini Models` and `Claude and GPT models` groups it shows up to four windows: weekly first and 5-hour second for each group, with the reset time when agy supplies one. These plan windows are separate from token totals: they are not inferred from usage events, never added to Hermes' prompt/completion token counts, and not synthesized as a static quota gauge for the status bar.
+
+## Hermes tools, forms and streaming
+
+The prompt asks agy to use only the offered Hermes tools through Hermes' `<tool_call>` bridge, and Hermes dispatches complete calls after validating their names and arguments. Direct ACP file and permission requests are refused; other agy-native behavior outside that bridge is unchanged. Enable Hermes' `clarify` tool when you want agy to ask questions through the native CLI/TUI form instead of printing a text menu.
+
+Streaming is real streaming on Hermes versions with the `process://` external-process marker: ordinary answer text and provider-supplied client-visible reasoning summaries arrive during the turn, subject to Hermes' `/reasoning show|hide` display control. Private chain-of-thought is neither requested nor inferred. Tool-call markup is held back until Hermes can validate and dispatch complete offered calls. When that confirmed streaming seam is absent, registration falls back to legacy `acp://agy` and buffered responses. The plugin passes through the provider events agy sends; it does not promise richer UI behavior than those events contain.
 
 ## Environment variables (optional)
 
@@ -50,7 +64,7 @@ Set them where the Hermes backend runs (its `.env` or service environment). A sh
 ## Behavior
 
 - The agy child gets the real `HOME`, because agy finds its login through it (Windows Credential Manager, the Linux keyring or its config directory). Hermes provider and tool secrets are stripped from its environment, and `AGY_CLI_DISABLE_AUTO_UPDATE=true` stops self-updates mid-request.
-- Hermes tools travel as `<tool_call>` blocks. Inside these tags the plugin asks agy for `function.arguments` as a JSON object to avoid double escaping and retries. Untagged calls still require a JSON string. For `execute_code`, the plugin suggests a separate `print()` for blank lines. Hermes declines agy's permission requests for its own tools.
+- Hermes tools travel as `<tool_call>` blocks. Inside these tags the plugin asks agy for `function.arguments` as a JSON object to avoid double escaping and retries. Untagged calls still require a JSON string. For `execute_code`, the plugin suggests a separate `print()` for blank lines. Direct ACP file and permission requests are refused, so approvals belong to Hermes.
 - On finish, timeout or interrupt the plugin stops agy and every helper it started: `taskkill /T /F` on Windows, the process group (`SIGTERM`, then `SIGKILL`) on Linux and macOS.
 - Hermes receives the token usage agy reports for each prompt.
 - agy keeps only the first ~191 KB of a single prompt and replaces the rest with `<truncated N bytes>`, which drops the newest messages of a long conversation. Prompts over 160 KB therefore go out as consecutive messages in the same agy session: each early part asks the model to reply `ACK`, and the last part asks it to answer the whole request. Each extra part costs one short model call; reported prompt tokens come from the final part (the real context size) while output and reasoning tokens are summed across parts.

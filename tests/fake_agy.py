@@ -24,12 +24,58 @@ def send(message):
     sys.stdout.flush()
 
 
+def update(kind, text):
+    send({"jsonrpc": "2.0", "method": "session/update",
+          "params": {"sessionId": "s1", "update": {"sessionUpdate": kind,
+                                                   "content": {"type": "text", "text": text}}}})
+
+
+def result(mid, usage=None):
+    turn = max(1, state["prompts"])
+    default_usage = {
+        "inputTokens": 100 * turn, "outputTokens": 7,
+        "cachedReadTokens": 40 if turn == 1 else 100 * (turn - 1),
+        "cachedWriteTokens": 0, "thoughtTokens": 3, "totalTokens": 100 * turn + 7,
+    }
+    send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn", "usage": usage or default_usage}})
+
+
+def error(mid, message):
+    send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32001, "message": message}})
+
+
+def request(method, params, request_id):
+    send({"jsonrpc": "2.0", "id": request_id, "method": method, "params": params})
+    for line in sys.stdin:
+        msg = json.loads(line)
+        if msg.get("id") == request_id:
+            return msg
+    return {}
+
+
 def options():
     return [
         {"id": "model", "category": "model", "type": "select", "currentValue": state["model"],
          "options": [{"value": v, "name": v} for v in ("gemini-4-neon", "gemini-4-carbon", "claude-opus-5-5")]},
         {"id": "thought_level", "category": "thought_level", "type": "select", "currentValue": state["thought_level"],
          "options": [{"value": v, "name": v} for v in ("low", "medium", "high", "xhigh")]},
+    ]
+
+
+def tool_call(name, arguments, call_id="call_1"):
+    return {"id": call_id, "type": "function",
+            "function": {"name": name, "arguments": json.dumps(arguments, separators=(",", ":"))}}
+
+
+def xml_call(call):
+    return f"<tool_call>{json.dumps(call, separators=(',', ':'))}</tool_call>"
+
+
+def clarify_questions():
+    return [
+        {"question": "Pick one", "choices": ["A", "B"]},
+        {"question": "Pick many", "choices": ["B", "C", "D"], "multi_select": True},
+        {"question": "Write text"},
     ]
 
 
@@ -67,10 +113,103 @@ for line in sys.stdin:
         reply = f"STATE {json.dumps(seen)}"
         ack = re.search(r"Reply only: (ACK \d+)\]", text)
         if ack:
-            reply = ack.group(1)
-        if "CALL_TOOL" in text:
-            call = {"id": "call_1", "type": "function", "function": {"name": "skills_list", "arguments": "{}"}}
-            reply = f"<tool_call>{json.dumps(call)}</tool_call>"
+            update("agent_message_chunk", ack.group(1))
+            result(mid)
+            continue
+        if "STREAM_HANDSHAKE" in text:
+            update("agent_thought_chunk", "fixture reasoning")
+            for piece in ("visible <", "tag> 2 < 3 ", '{"id":"item", "name":"ok"} ', "ready\n"):
+                update("agent_message_chunk", piece)
+            sentinel = os.environ.get("FAKE_AGY_STREAM_SENTINEL", "")
+            deadline = time.monotonic() + 8
+            while sentinel and not os.path.exists(sentinel) and time.monotonic() < deadline:
+                time.sleep(0.02)
+            if not sentinel or not os.path.exists(sentinel):
+                error(mid, "stream handshake was not released")
+                continue
+            update("agent_message_chunk", "answer")
+            result(mid)
+            continue
+        if "STREAM_FORM" in text:
+            thought_xml = xml_call(tool_call("not_offered", {}, "thought_xml"))
+            thought_bare = json.dumps(tool_call("not_offered", {}, "thought_bare"), separators=(",", ":"))
+            update("agent_thought_chunk", "client-visible summary ")
+            update("agent_thought_chunk", thought_xml[:4])
+            update("agent_thought_chunk", thought_xml[4:])
+            update("agent_thought_chunk", " summary-tail ")
+            update("agent_thought_chunk", thought_bare[:17])
+            update("agent_thought_chunk", thought_bare[17:])
+            update("agent_message_chunk", "Choosing ")
+            sentinel = os.environ.get("FAKE_AGY_STREAM_SENTINEL", "")
+            deadline = time.monotonic() + 8
+            while sentinel and not os.path.exists(sentinel) and time.monotonic() < deadline:
+                time.sleep(0.02)
+            if not sentinel or not os.path.exists(sentinel):
+                error(mid, "stream sentinel was not released")
+                continue
+            call = tool_call("clarify", {"questions": clarify_questions()}, "call_clarify_1")
+            payload = xml_call(call)
+            update("agent_message_chunk", "<too")
+            update("agent_message_chunk", "l_call>" + payload[len("<tool_call>"):len("<tool_call>") + 20])
+            update("agent_message_chunk", payload[len("<tool_call>") + 20:])
+            result(mid)
+            continue
+        if "CLOSE_BLOCK" in text:
+            update("agent_message_chunk", "first delta")
+            time.sleep(600)
+        if "ERROR_AFTER_DELTA" in text:
+            update("agent_message_chunk", "before error")
+            error(mid, "scripted prompt failure")
+            continue
+        if "FS_PERMISSION" in text:
+            target = os.environ.get("FAKE_AGY_TARGET", os.path.join(os.getcwd(), "target.txt"))
+            fs_reply = request("fs/read_text_file", {"path": target}, 901)
+            permission_reply = request("session/request_permission", {"options": []}, 902)
+            outcome = {"fs_error": (fs_reply.get("error") or {}).get("message", ""),
+                       "permission": ((permission_reply.get("result") or {}).get("outcome") or {}).get("outcome", "")}
+            reply = "STATE " + json.dumps(dict(seen, acp_requests=outcome))
+        elif "BARE_TOOL" in text:
+            payload = json.dumps(tool_call("skills_list", {}, "bare_1"), separators=(",", ":"))
+            update("agent_message_chunk", payload[:13])
+            update("agent_message_chunk", payload[13:])
+            result(mid)
+            continue
+        elif "ORDINARY_JSON" in text:
+            payload = 'prelude {"note":"not a tool","nested":{"x":1}} postlude'
+            update("agent_message_chunk", payload[:20])
+            update("agent_message_chunk", payload[20:])
+            result(mid)
+            continue
+        elif "UNKNOWN_TOOL" in text:
+            update("agent_message_chunk", xml_call(tool_call("not_offered", {}, "bad_1")))
+            result(mid)
+            continue
+        elif "MALFORMED_TOOL" in text:
+            update("agent_message_chunk", '<tool_call>{"id":"broken"')
+            result(mid)
+            continue
+        elif "XML_THEN_INCOMPLETE_BARE" in text:
+            payload = '{"id":"partial","type":"function","function":{"name":"skills_list","arguments":"{}"'
+            update("agent_message_chunk", xml_call(tool_call("skills_list", {}, "xml_first")))
+            update("agent_message_chunk", payload)
+            result(mid)
+            continue
+        elif "INCOMPLETE_BARE" in text:
+            payload = '{"id":"partial","type":"function","function":{"name":"skills_list","arguments":"{}"'
+            update("agent_message_chunk", payload[:19])
+            update("agent_message_chunk", payload[19:])
+            result(mid)
+            continue
+        elif "MALFORMED_ARGS" in text:
+            call = {"id": "bad_args", "type": "function",
+                    "function": {"name": "skills_list", "arguments": "{not-json"}}
+            update("agent_message_chunk", xml_call(call))
+            result(mid)
+            continue
+        elif "MULTI_TOOL" in text:
+            reply = xml_call(tool_call("skills_list", {}, "multi_1")) + "\n" + xml_call(tool_call("skills_list", {}, "multi_2"))
+        elif "CALL_TOOL" in text:
+            reply = xml_call(tool_call("skills_list", {}))
         elif "CALL_CODE" in text or "BARE_CODE" in text:
             args = {"code": "print('\\nResults:')\nprint(42)"}
             call = {"id": "call_2", "type": "function", "function": {"name": "execute_code", "arguments": args}}
@@ -78,14 +217,8 @@ for line in sys.stdin:
                 call["function"]["arguments"] = json.dumps(args)
                 reply = json.dumps(call)
             else:
-                reply = f"<tool_call>{json.dumps(call)}</tool_call>"
-        send({"jsonrpc": "2.0", "method": "session/update",
-              "params": {"sessionId": "s1", "update": {"sessionUpdate": "agent_message_chunk",
-                                                     "content": {"type": "text", "text": reply}}}})
-        turn = max(1, state["prompts"])
-        send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn", "usage": {
-            "inputTokens": 100 * turn, "outputTokens": 7,
-            "cachedReadTokens": 40 if turn == 1 else 100 * (turn - 1),
-            "cachedWriteTokens": 0, "thoughtTokens": 3, "totalTokens": 100 * turn + 7}}})
+                reply = xml_call(call)
+        update("agent_message_chunk", reply)
+        result(mid)
     elif mid is not None:
         send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": f"unknown {method}"}})

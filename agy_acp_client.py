@@ -25,14 +25,19 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
+import json
 import logging
 import math
 import os
+import queue
 import re
 import shutil
 import signal
 import subprocess
+import threading
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from types import SimpleNamespace
 from typing import Any
 
 from agent.acp_client import ACPClient
@@ -40,7 +45,7 @@ from agent.acp_client import ACPClient
 logger = logging.getLogger(__name__)
 
 IS_WINDOWS = os.name == "nt"
-AGY_MARKER_BASE_URL = "acp://agy"
+AGY_MARKER_BASE_URL = "process://agy-cli"
 AGY_PLACEHOLDER_MODEL = "agy-cli"
 # thought_level values advertised by agy 1.5.31, weakest first.
 AGY_EFFORTS = ("low", "medium", "high", "xhigh")
@@ -55,6 +60,14 @@ DEFAULT_MAX_PROMPT_BYTES = 160_000
 _MIN_PROMPT_BYTES = 2_048
 _PART_HEADER_RESERVE = 400
 _SECRET_NAME = re.compile(r"(?i)(api[_-]?key|token|secret|password|passwd|credential|private[_-]?key)")
+_ANSI_ESCAPE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+_TOOL_MARK = re.compile(r"[<{]")
+_SPACE = re.compile(r"\s*")
+_BARE_TOOL = re.compile(r'\{\s*"id"\s*:\s*"[^"]+"\s*,\s*"type"\s*:\s*"function"\s*,\s*"function"\s*:')
+_BARE_TOOL_HEAD = re.compile(r'\{\s*"id"\s*:\s*"[^"]+"\s*,\s*"type"\s*:\s*"function"\s*,\s*"function"')
+_BARE_TOOL_CALL = re.compile(
+    r'\{\s*"id"\s*:\s*"[^"]+"\s*,\s*"type"\s*:\s*"function"\s*,\s*"function"\s*:\s*\{.*?\}\s*\}',
+    re.DOTALL)
 
 
 @dataclass
@@ -62,6 +75,10 @@ class _Turn:
     effort: str | None = None
     result: dict[str, Any] = field(default_factory=dict)
     model: str = ""
+    tools: frozenset[str] = frozenset()
+    events: queue.SimpleQueue | None = None
+    proc: subprocess.Popen[str] | None = None
+    stopped: bool = False
 
 
 _TURN: contextvars.ContextVar[_Turn | None] = contextvars.ContextVar("agy_cli_turn", default=None)
@@ -147,8 +164,6 @@ def _token_count(value: Any) -> int | None:
 
 
 def _usage(raw: Any) -> Any:
-    from types import SimpleNamespace
-
     raw = raw if isinstance(raw, dict) else {}
 
     def count(key: str) -> int:
@@ -262,6 +277,164 @@ def _with_execute_code_hint(tool: dict[str, Any]) -> dict[str, Any]:
     return {**tool, "function": {**fn, "description": f"{description} {hint}".strip()}}
 
 
+# ── Hermes-native tool form ───────────────────────────────────────────────
+def _tool_names(tools: Any, tool_choice: Any) -> frozenset[str]:
+    if tool_choice == "none":
+        return frozenset()
+    names: set[str] = set()
+    for tool in tools or []:
+        fn = tool.get("function") if isinstance(tool, dict) else None
+        if isinstance(fn, dict) and isinstance(fn.get("name"), str) and fn["name"].strip():
+            names.add(fn["name"].strip())
+    if isinstance(tool_choice, dict):
+        fn = tool_choice.get("function")
+        if isinstance(fn, dict) and isinstance(fn.get("name"), str) and fn["name"].strip():
+            return frozenset({fn["name"].strip()}) & frozenset(names)
+    return frozenset(names)
+
+
+def _call_fields(call: Any) -> tuple[str, str]:
+    if isinstance(call, dict):
+        fn = call.get("function")
+        name = fn.get("name") if isinstance(fn, dict) else ""
+        return str(call.get("id") or call.get("call_id") or ""), str(name or "")
+    fn = getattr(call, "function", None)
+    return (str(getattr(call, "id", "") or getattr(call, "call_id", "") or ""),
+            str(getattr(fn, "name", "") or ""))
+
+
+def _project_tool_results(messages: Any) -> list[dict[str, Any]]:
+    """Copy the transcript and label each prior tool result with the assistant call it answered.
+
+    The parent formatter renders message content but drops assistant ``tool_calls`` metadata; a bare
+    "Tool:" row is ambiguous for a backend that cannot see the OpenAI tool channel. The added text is
+    descriptive only — no executable markup and no mutation of Hermes' message objects.
+    """
+    calls: dict[str, str] = {}
+    projected: list[dict[str, Any]] = []
+    for message in (m for m in (messages or []) if isinstance(m, dict)):
+        copy = dict(message)
+        if str(message.get("role") or "") == "assistant":
+            for call in message.get("tool_calls") or []:
+                call_id, name = _call_fields(call)
+                if call_id:
+                    calls[call_id] = name or "tool"
+        elif str(message.get("role") or "") == "tool":
+            call_id = str(message.get("tool_call_id") or "")
+            if call_id in calls:
+                label = f"Result of Hermes tool {calls[call_id]} (call id {call_id}):"
+                content = message.get("content")
+                if isinstance(content, list):
+                    copy["content"] = [label, *content]
+                elif isinstance(content, str) or content is None:
+                    copy["content"] = f"{label}\n{content or '(empty result)'}"
+                elif isinstance(content, dict) and isinstance(content.get("text"), str):
+                    copy["content"] = [label, content]
+        projected.append(copy)
+    return projected
+
+
+def _with_tool_guidance(header: str, tools: frozenset[str]) -> str:
+    if not tools:
+        return header
+    guidance = ("Use only the listed Hermes tools via <tool_call> blocks. Do not use native Antigravity tools. "
+                "Treat tool results as completed actions, not requests to repeat them.")
+    if "clarify" in tools:
+        guidance = ("When a user decision is needed call Hermes clarify, not a text menu. Group independent questions "
+                    "in one questions array; ask dependent ones later. Put options in choices, recommended first; use "
+                    "multi_select for checkboxes or omit choices for free text. Respect skipped/cancelled answers; "
+                    "approvals belong to Hermes.\n\n" + guidance)
+    return header + "\n\n" + guidance
+
+
+def _possible_tool(text: str, pos: int) -> bool:
+    """Whether the tail at *pos* is still a possible tool-opener prefix."""
+    if text[pos] == "<":
+        return any(tag.startswith(text[pos:]) for tag in ("<tool_call", "</tool_call"))
+    pos += 1
+    for token in ('"id"', ":", None, ",", '"type"', ":", '"function"', ",", '"function"', ":"):
+        pos = _SPACE.match(text, pos).end()
+        if pos == len(text):
+            return True
+        if token is None:
+            if text[pos] != '"':
+                return False
+            end = text.find('"', pos + 1)
+            if end < 0:
+                return True
+            pos = end + 1
+        elif text.startswith(token, pos):
+            pos += len(token)
+        else:
+            return token.startswith(text[pos:])
+    return False
+
+
+def _incomplete_xml_start(text: str) -> int:
+    for pos, char in enumerate(text):
+        if char != "<":
+            continue
+        tail = text[pos:]
+        if tail.startswith(("<tool_call", "</tool_call")):
+            return pos
+        if len(tail) > 1 and any(tag.startswith(tail) for tag in ("<tool_call", "</tool_call")):
+            return pos
+    return -1
+
+
+def _strip_unfinished_tool_markup(text: str) -> str:
+    """Hide broken or undispatched bridge markup; ordinary JSON and angle brackets pass through."""
+    cleaned = re.sub(r"<tool_call\b.*?</tool_call>", "", str(text or ""), flags=re.DOTALL)
+    while match := _BARE_TOOL.search(cleaned):
+        complete = _BARE_TOOL_CALL.match(cleaned, match.start())
+        end = complete.end() if complete else len(cleaned)
+        cleaned = cleaned[:match.start()] + cleaned[end:]
+    cleaned = cleaned.replace("</tool_call>", "")
+    if (start := _incomplete_xml_start(cleaned)) >= 0:
+        cleaned = cleaned[:start]
+    return cleaned.strip()
+
+
+class _LiveParts(list):
+    """Emit ordinary chunks immediately; hold only confirmed tool protocol for the parent parser."""
+
+    def __init__(self, emit: Any, field: str):
+        super().__init__()
+        self.emit = emit
+        self.field = field
+        self.pending = ""
+
+    def append(self, text: str) -> None:
+        text = str(text or "")
+        if self:
+            return super().append(text)
+        text = self.pending + text
+        self.pending = ""
+        for marker in _TOOL_MARK.finditer(text):
+            pos = marker.start()
+            if text.startswith(("<tool_call", "</tool_call"), pos) or _BARE_TOOL.match(text, pos):
+                super().append(text[pos:])
+            elif _possible_tool(text, pos):
+                self.pending = text[pos:]
+            else:
+                continue
+            text = text[:pos]
+            break
+        if text:
+            self.emit((self.field, text))
+
+    def flush_pending(self) -> None:
+        """End-of-turn ambiguity resolution: ordinary trailing markup goes out, protocol fragments do not."""
+        text, self.pending = self.pending, ""
+        if not text:
+            return
+        if text.startswith("<") and len(text) > 1:
+            return
+        if _BARE_TOOL_HEAD.match(text):
+            return
+        self.emit((self.field, text))
+
+
 # ── process environment ───────────────────────────────────────────────────
 def hide_window_flags() -> int:
     """Hide the console a Windows child would flash; 0 (required) everywhere else."""
@@ -311,6 +484,73 @@ def agy_setup_status(*, command: str | None = None, timeout: float = 30, **_: An
             "detail": "" if logged_in else "agy is installed but not signed in. Run `agy login`, then select this provider again."}
 
 
+# ── account usage ─────────────────────────────────────────────────────────
+def _safe_group_name(value: Any) -> str:
+    """One printable single-line group label; agy's JSON is display input, never trusted verbatim."""
+    if not isinstance(value, str):
+        return ""
+    text = _ANSI_ESCAPE.sub("", value)
+    text = "".join(ch for ch in text if ch.isprintable() and ch not in "\r\n\t")
+    return " ".join(text.split())[:80].strip()
+
+
+def _aware_reset(value: Any) -> datetime | None:
+    if not isinstance(value, str) or not (text := value.strip()):
+        return None
+    try:
+        parsed = datetime.fromisoformat(text[:-1] + "+00:00" if text.endswith("Z") else text)
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo is not None and parsed.utcoffset() is not None else None
+
+
+def fetch_agy_usage(provider: str) -> Any | None:
+    """On-demand plan windows from ``agy usage --json``; every failure is simply "unavailable"."""
+    executable = shutil.which(resolve_agy_command())
+    if not executable:
+        return None
+    try:
+        run = subprocess.run([executable, "usage", "--json"], env=child_env(), stdin=subprocess.DEVNULL,
+                             capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=6,
+                             creationflags=hide_window_flags(), check=True)
+        payload = json.loads(run.stdout)
+    except (OSError, subprocess.SubprocessError, ValueError, RecursionError):
+        return None
+    if not isinstance(payload, dict) or payload.get("status") != "SUCCESS":
+        return None
+    command = payload.get("command")
+    if not isinstance(command, dict) or command.get("name") != "usage" or not isinstance(command.get("data"), dict):
+        return None
+    groups = command["data"].get("groups")
+    if not isinstance(groups, list):
+        return None
+    from agent.account_usage import AccountUsageWindow
+
+    windows: list[Any] = []
+    for group in groups:
+        if not isinstance(group, dict) or not (group_name := _safe_group_name(group.get("name"))):
+            continue
+        buckets = group.get("buckets")
+        if not isinstance(buckets, list):
+            continue
+        for window_name, label in (("weekly", "Weekly"), ("5h", "5h")):
+            bucket = next((b for b in buckets if isinstance(b, dict) and b.get("window") == window_name), None)
+            if bucket is None:
+                continue
+            fraction = bucket.get("remaining_fraction")
+            if type(fraction) not in (int, float) or not 0 <= fraction <= 1:
+                continue
+            windows.append(AccountUsageWindow(
+                label=f"{group_name} - {label}", used_percent=round((1 - float(fraction)) * 100, 8),
+                reset_at=_aware_reset(bucket.get("reset_time")), scope="model"))
+    if not windows:
+        return None
+    from agent.account_usage import AccountUsageSnapshot
+
+    return AccountUsageSnapshot(provider=provider, source="agy usage", title="Antigravity",
+                                fetched_at=datetime.now(timezone.utc), windows=tuple(windows))
+
+
 def kill_process_tree(proc: subprocess.Popen) -> None:
     """Stop *proc* and everything it started. agy launches helpers that outlive a plain terminate():
     on Windows ``taskkill /T`` walks the tree; on POSIX the child leads its own process group."""
@@ -347,7 +587,8 @@ class AgyACPClient(ACPClient):
     _cancelled = False
 
     def _spawn(self) -> subprocess.Popen[str]:
-        if self._cancelled:
+        turn = _TURN.get()
+        if self._cancelled or (turn is not None and turn.stopped):
             raise RuntimeError("Antigravity ACP request was cancelled before agy started.")
         logger.info("%s spawning %s %s (cwd=%s)", self.label, self._acp_command, " ".join(self._acp_args), self._acp_cwd)
         try:
@@ -365,7 +606,9 @@ class AgyACPClient(ACPClient):
         with self._active_process_lock:
             self._active_processes.add(proc)
             self.is_closed = False
-            cancelled = self._cancelled
+            if turn is not None:
+                turn.proc = proc
+            cancelled = self._cancelled or (turn is not None and turn.stopped)
         if cancelled:
             self._release_process(proc)
             raise RuntimeError("Antigravity ACP request was cancelled while agy was starting.")
@@ -396,9 +639,12 @@ class AgyACPClient(ACPClient):
             "arguments must be a JSON string.\n[",
             "Inside <tool_call> tags, arguments must be a JSON object. "
             "Without those tags, keep arguments as a JSON string.\n[", 1)
-        prompt_text = header + separator + transcript
         turn = _TURN.get() or _Turn()
-        with self._session(timeout_seconds) as (session, request):
+        if not turn.tools:
+            header = header.replace("Use ACP capabilities to complete tasks.", "Do not use native Antigravity tools.", 1)
+        header = _with_tool_guidance(header, turn.tools)
+        prompt_text = header + separator + transcript
+        with self._session(timeout_seconds, allow_file_requests=False) as (session, request):
             session_id = str(session.get("sessionId") or "").strip()
             selection, suffix_effort, chosen = model_selection(session, model)
             if selection is not None:
@@ -433,19 +679,39 @@ class AgyACPClient(ACPClient):
                     {"type": "text", "text": _part_header(index, len(parts)) + part}]}, text_parts=[], reasoning_parts=[])
                 usages.append(ack.get("usage") if isinstance(ack, dict) else None)
             final = parts[-1] if len(parts) == 1 else _part_header(len(parts), len(parts)) + parts[-1]
-            text_parts: list[str] = []
-            reasoning_parts: list[str] = []
+            streaming = turn.events is not None
+            text_parts: list[str] = _LiveParts(turn.events.put, "content") if streaming else []
+            reasoning_parts: list[str] = _LiveParts(turn.events.put, "reasoning_content") if streaming else []
             result = request("session/prompt", {"sessionId": session_id, "prompt": [{"type": "text", "text": final}]},
                              text_parts=text_parts, reasoning_parts=reasoning_parts)
+            if streaming:
+                text_parts.flush_pending()
+                reasoning_parts.flush_pending()
             turn.result = dict(result) if isinstance(result, dict) else {}
             if usages:
                 turn.result["usage"] = _merge_part_usage([*usages, turn.result.get("usage")])
-            return "".join(text_parts), "".join(reasoning_parts)
+            return "".join(text_parts), _strip_unfinished_tool_markup("".join(reasoning_parts))
 
     def _create_chat_completion(self, *, stream: bool = False, **kwargs: Any) -> Any:
+        kwargs["messages"] = _project_tool_results(kwargs.get("messages"))
         if tools := kwargs.get("tools"):
             kwargs["tools"] = [_with_execute_code_hint(tool) for tool in tools]
-        turn = _Turn(effort=normalize_effort(kwargs.pop("reasoning_effort", None)))
+        turn = _Turn(effort=normalize_effort(kwargs.pop("reasoning_effort", None)),
+                     tools=_tool_names(kwargs.get("tools"), kwargs.get("tool_choice")))
+        return self._stream(turn, kwargs) if stream else self._complete(turn, kwargs)
+
+    @staticmethod
+    def _valid_tool_call(call: Any, tools: frozenset[str]) -> bool:
+        function = getattr(call, "function", None)
+        if getattr(function, "name", "") not in tools:
+            return False
+        try:
+            arguments = json.loads(getattr(function, "arguments", "") or "")
+        except (TypeError, ValueError, RecursionError):
+            return False
+        return isinstance(arguments, dict)
+
+    def _complete(self, turn: _Turn, kwargs: dict[str, Any]) -> Any:
         token = _TURN.set(turn)
         try:
             completion = super()._create_chat_completion(stream=False, **kwargs)
@@ -453,10 +719,63 @@ class AgyACPClient(ACPClient):
             _TURN.reset(token)
         completion.usage = _usage(turn.result.get("usage"))
         choice = completion.choices[0]
-        if choice.finish_reason != "tool_calls":
-            choice.finish_reason = _FINISH_REASONS.get(str(turn.result.get("stopReason") or ""), "stop")
-        if not stream:
-            return completion
-        from agent.acp_openai_bridge import completion_to_stream_chunks
+        message = choice.message
+        calls = list(message.tool_calls or [])
+        valid = [call for call in calls if self._valid_tool_call(call, turn.tools)]
+        if len(valid) != len(calls):
+            message.tool_calls = valid
+        if message.content:
+            message.content = _strip_unfinished_tool_markup(message.content) or None
+        choice.finish_reason = ("tool_calls" if message.tool_calls else
+                                _FINISH_REASONS.get(str(turn.result.get("stopReason") or ""), "stop"))
+        return completion
 
-        return completion_to_stream_chunks(completion)
+    def _stream(self, turn: _Turn, kwargs: dict[str, Any]) -> Any:
+        """Lazy OpenAI chunk stream over the synchronous ACP request running on one worker."""
+        events = turn.events = queue.SimpleQueue()
+
+        def run() -> None:
+            try:
+                events.put(self._complete(turn, kwargs))
+            except BaseException as exc:  # the consumer owns the exception; no worker traceback noise
+                events.put(exc)
+
+        worker = threading.Thread(target=contextvars.copy_context().run, args=(run,), daemon=True)
+        worker.start()
+        try:
+            while True:
+                event = events.get()
+                if isinstance(event, BaseException):
+                    raise event
+                if not isinstance(event, tuple):
+                    completion = event
+                    choice = completion.choices[0]
+                    content = choice.message.content
+                    if content:
+                        yield self._stream_chunk(kwargs, "content", content)
+                        choice.message.content = None
+                    reasoning = getattr(choice.message, "reasoning_content", None)
+                    if reasoning:
+                        yield self._stream_chunk(kwargs, "reasoning_content", reasoning)
+                        choice.message.reasoning_content = None
+                        choice.message.reasoning = None
+                    from agent.acp_openai_bridge import completion_to_stream_chunks
+
+                    yield from completion_to_stream_chunks(completion)
+                    return
+                field, text = event
+                yield self._stream_chunk(kwargs, field, text)
+        finally:
+            with self._active_process_lock:
+                turn.stopped = True
+                proc = turn.proc if turn.proc in self._active_processes else None
+            if proc is not None:
+                self._terminate_process(proc)
+            worker.join(timeout=3)
+
+    def _stream_chunk(self, kwargs: dict[str, Any], field: str, text: str) -> Any:
+        delta = SimpleNamespace(role="assistant", content=text if field == "content" else None,
+                                reasoning_content=text if field == "reasoning_content" else None,
+                                tool_calls=None)
+        return SimpleNamespace(model=kwargs.get("model") or self.placeholder_model, usage=None,
+                               choices=[SimpleNamespace(index=0, delta=delta, finish_reason=None)])

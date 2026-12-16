@@ -8,14 +8,20 @@ hermes-agent checkout or install dir when it is not importable already:
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
+import re
+import shlex
 import sys
 import tempfile
 import threading
 import time
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 FAKE = str(ROOT / "tests" / "fake_agy.py")
@@ -27,6 +33,22 @@ try:
     import agy_acp_client as m
 except ImportError as exc:  # pragma: no cover - environment guard
     raise unittest.SkipTest(f"Hermes source not importable ({exc}); set HERMES_AGENT_SRC") from exc
+
+
+_PROFILE_MODULE = None
+
+
+def profile_module():
+    """Load the plugin package itself (not the installed copy) once, with relative imports intact."""
+    global _PROFILE_MODULE
+    if _PROFILE_MODULE is None:
+        spec = importlib.util.spec_from_file_location(
+            "agy_cli_plugin_under_test", ROOT / "__init__.py", submodule_search_locations=[str(ROOT)])
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = module
+        spec.loader.exec_module(module)
+        _PROFILE_MODULE = module
+    return _PROFILE_MODULE
 
 
 def _alive(pid: int) -> bool:
@@ -76,6 +98,29 @@ class PureHelpers(unittest.TestCase):
         self.assertTrue(all(len(p.encode("utf-8")) <= 1000 for p in parts))
         self.assertEqual(m.split_prompt("short", 1000), ["short"])
 
+    def test_live_parts_keep_ordinary_markup_flowing_and_flush_edge_bytes(self):
+        cases = [
+            (["a < b"], "a < b"),
+            (["a <", " b"], "a < b"),
+            (["a <", "tool", "x"], "a <toolx"),
+            (['{"id":"it', 'em", "name":"ok"} '], '{"id":"item", "name":"ok"} '),
+            (["single <"], "single <"),
+            (["single {"], "single {"),
+        ]
+        for chunks, expected in cases:
+            events = []
+            parts = m._LiveParts(events.append, "content")
+            for chunk in chunks:
+                parts.append(chunk)
+            parts.flush_pending()
+            self.assertEqual("".join(text for _, text in events), expected)
+        events = []
+        incomplete = m._LiveParts(events.append, "content")
+        incomplete.append("before <tool_ca")
+        incomplete.flush_pending()
+        self.assertEqual(events, [("content", "before ")])
+        self.assertEqual(incomplete.pending, "")
+
     def test_normalize_effort(self):
         self.assertEqual([m.normalize_effort(e) for e in ("none", "minimal", "low", "high", "max", "", "weird")],
                          [None, "low", "low", "high", "xhigh", None, None])
@@ -104,20 +149,22 @@ class PureHelpers(unittest.TestCase):
 
 class AgainstFakeAgent(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.mkdtemp()
+        self.tmp = self.enterContext(tempfile.TemporaryDirectory())
         self.pidfile = os.path.join(self.tmp, "helper.pid")
         self._env = {k: os.environ.get(k) for k in ("OPENAI_API_KEY", "FAKE_AGY_CHILD_PIDFILE", "FAKE_AGY_HANG",
                                                  "FAKE_AGY_MAX_BYTES", "FAKE_AGY_PROMPT_LOG",
-                                                 "HERMES_AGY_ACP_MAX_PROMPT_BYTES")}
+                                                 "HERMES_AGY_ACP_MAX_PROMPT_BYTES", "FAKE_AGY_STREAM_SENTINEL", "FAKE_AGY_TARGET")}
         os.environ["OPENAI_API_KEY"] = "sk-test-not-real"
         os.environ["FAKE_AGY_CHILD_PIDFILE"] = self.pidfile
         os.environ.pop("FAKE_AGY_HANG", None)
         self.client = m.AgyACPClient(command=sys.executable, args=[FAKE], acp_cwd=self.tmp)
 
     def tearDown(self):
-        self.client.close()
-        for key, value in self._env.items():
-            os.environ.pop(key, None) if value is None else os.environ.__setitem__(key, value)
+        try:
+            self.client.close()
+        finally:
+            for key, value in self._env.items():
+                os.environ.pop(key, None) if value is None else os.environ.__setitem__(key, value)
 
     def _state(self, completion) -> dict:
         content = completion.choices[0].message.content
@@ -189,6 +236,10 @@ class AgainstFakeAgent(unittest.TestCase):
         self.assertIn(body, with_tools)
         self.assertIn(body, without_tools)
         self.assertNotIn("arguments must be a JSON object", without_tools)
+        header = without_tools.split("Conversation transcript:", 1)[0]
+        self.assertIn("Do not use native Antigravity tools.", header)
+        self.assertNotIn("Use ACP capabilities to complete tasks.", header)
+        self.assertNotIn("Use only the listed Hermes tools", header)
         call = completion.choices[0].message.tool_calls[0]
         code = json.loads(call.function.arguments)["code"]
         self.assertEqual(code, "print('\\nResults:')\nprint(42)")
@@ -232,6 +283,214 @@ class AgainstFakeAgent(unittest.TestCase):
         self.assertEqual(completion.usage.completion_tokens_details.reasoning_tokens, 3 * len(prompts))
         self.assertEqual(completion.usage.total_tokens, 100 * len(prompts) + 7 * len(prompts))
 
+    def test_stream_form_clarify_round_trip_through_hermes_tool(self):
+        from tools.clarify_tool import clarify_tool
+
+        log = Path(self.tmp) / "prompts.jsonl"
+        sentinel = Path(self.tmp) / "release-stream"
+        os.environ["FAKE_AGY_PROMPT_LOG"] = str(log)
+        os.environ["FAKE_AGY_STREAM_SENTINEL"] = str(sentinel)
+        tools = [{"type": "function", "function": {"name": "clarify", "description": "Ask."}}]
+        stream = self.client.chat.completions.create(
+            model="gemini-4-neon", messages=[{"role": "user", "content": "STREAM_FORM"}], tools=tools,
+            stream=True, timeout=60)
+        iterator = iter(stream)
+        first, second = next(iterator), next(iterator)
+        self.assertEqual(first.choices[0].delta.reasoning_content, "client-visible summary ")
+        self.assertEqual(second.choices[0].delta.content, "Choosing ")
+        self.assertFalse(sentinel.exists(), "the fake agent answered before the streamed deltas were consumed")
+        sentinel.write_text("go", encoding="utf-8")
+        chunks = [first, second, *list(iterator)]
+
+        streamed_text = "".join((c.choices[0].delta.content or "") for c in chunks if c.choices)
+        self.assertEqual(streamed_text, "Choosing ")
+        self.assertNotIn("<tool_call", streamed_text)
+        self.assertNotIn('"function"', streamed_text)
+        reasoning = [c.choices[0].delta.reasoning_content for c in chunks if c.choices and c.choices[0].delta.reasoning_content]
+        reasoning_text = "".join(reasoning)
+        self.assertEqual(reasoning_text, "client-visible summary summary-tail")
+        self.assertNotIn("<tool_call", reasoning_text)
+        self.assertNotIn("thought_xml", reasoning_text)
+        self.assertNotIn("thought_bare", reasoning_text)
+        final = next(c for c in chunks if c.choices and c.choices[0].finish_reason)
+        self.assertEqual(final.choices[0].finish_reason, "tool_calls")
+        self.assertEqual(len(final.choices[0].delta.tool_calls), 1)
+        call = final.choices[0].delta.tool_calls[0]
+        self.assertEqual((call.id, call.function.name), ("call_clarify_1", "clarify"))
+        arguments = json.loads(call.function.arguments)
+        self.assertEqual(len(arguments["questions"]), 3)
+        self.assertEqual(chunks[-1].usage.total_tokens, 107)
+
+        seen_callbacks = []
+
+        def callback(questions):
+            seen_callbacks.append(questions)
+            return {"answers": {"q0": "A", "q1": ["B", "C"], "q2": "custom"}, "outcome": "submitted"}
+
+        result_text = clarify_tool(arguments["questions"], callback=callback)
+        result = json.loads(result_text)
+        self.assertEqual(result["outcome"], "submitted")
+        self.assertEqual([r["status"] for r in result["responses"]], ["answered"] * 3)
+        self.assertEqual(result["responses"][1]["user_response"], ["B", "C"])
+        self.assertEqual(result["responses"][2]["user_response"], "custom")
+        self.assertEqual(len(seen_callbacks), 1)
+
+        assistant_call = {"id": call.id, "type": "function",
+                          "function": {"name": call.function.name, "arguments": call.function.arguments}}
+        tool_message = {"role": "tool", "tool_call_id": call.id, "content": [result_text]}
+        messages = [{"role": "user", "content": "STREAM_FORM"},
+                    {"role": "assistant", "content": "", "tool_calls": [assistant_call]}, tool_message,
+                    {"role": "user", "content": "continue"}]
+        self.client.chat.completions.create(model="gemini-4-neon", messages=messages, tools=tools, timeout=60)
+        prompts = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+        self.assertIn("Use only the listed Hermes tools", prompts[0])
+        self.assertIn("call Hermes clarify, not a text menu", prompts[0])
+        self.assertLess(prompts[0].index("Use only the listed Hermes tools"), prompts[0].index("Conversation transcript:"))
+        self.assertIn(f"Result of Hermes tool clarify (call id {call.id}):", prompts[-1])
+        self.assertIn('"outcome": "submitted"', prompts[-1])
+        self.assertIn("custom", prompts[-1])
+        transcript = prompts[-1].split("Conversation transcript:", 1)[1]
+        self.assertNotIn("<tool_call>{", transcript)
+        self.assertEqual(tool_message["content"], [result_text], "the caller's message object was mutated")
+
+        cancelled = json.loads(clarify_tool(arguments["questions"], callback=lambda q: {"answers": {}, "outcome": "cancelled"}))
+        self.assertEqual(cancelled["outcome"], "cancelled")
+        self.assertTrue(all(r["user_response"] is None for r in cancelled["responses"]))
+        skipped = json.loads(clarify_tool(arguments["questions"], callback=lambda q: {
+            "answers": {"q0": None, "q1": None, "q2": None}, "outcome": "submitted"}))
+        self.assertEqual(skipped["outcome"], "submitted")
+        self.assertEqual([r["status"] for r in skipped["responses"]], ["skipped"] * 3)
+        self.assertTrue(all(r["user_response"] is None for r in skipped["responses"]))
+
+    def test_multiple_valid_calls_are_preserved(self):
+        tools = [{"type": "function", "function": {"name": "skills_list", "description": "x"}}]
+        completion = self.client.chat.completions.create(
+            model="gemini-4-neon", messages=[{"role": "user", "content": "MULTI_TOOL"}], tools=tools, timeout=60)
+        calls = completion.choices[0].message.tool_calls
+        self.assertEqual([call.id for call in calls], ["multi_1", "multi_2"])
+        self.assertTrue(all(json.loads(call.function.arguments) == {} for call in calls))
+        self.assertEqual(completion.choices[0].finish_reason, "tool_calls")
+
+    def test_stream_bare_tool_json_and_ordinary_json(self):
+        tools = [{"type": "function", "function": {"name": "skills_list", "description": "x"}}]
+        bare = list(self.client.chat.completions.create(
+            model="gemini-4-neon", messages=[{"role": "user", "content": "BARE_TOOL"}], tools=tools,
+            stream=True, timeout=60))
+        final = next(c for c in bare if c.choices and c.choices[0].finish_reason)
+        self.assertEqual(final.choices[0].finish_reason, "tool_calls")
+        self.assertEqual((final.choices[0].delta.tool_calls[0].id,
+                          final.choices[0].delta.tool_calls[0].function.name), ("bare_1", "skills_list"))
+        self.assertFalse(any("<tool_call" in (c.choices[0].delta.content or "") for c in bare if c.choices))
+        self.assertEqual("".join((c.choices[0].delta.content or "") for c in bare if c.choices), "")
+
+        ordinary = list(self.client.chat.completions.create(
+            model="gemini-4-neon", messages=[{"role": "user", "content": "ORDINARY_JSON"}], tools=tools,
+            stream=True, timeout=60))
+        text = "".join((c.choices[0].delta.content or "") for c in ordinary if c.choices)
+        self.assertEqual(text, 'prelude {"note":"not a tool","nested":{"x":1}} postlude')
+        self.assertEqual(text.count("not a tool"), 1)
+        finish = next(c for c in ordinary if c.choices and c.choices[0].finish_reason)
+        self.assertEqual(finish.choices[0].finish_reason, "stop")
+        self.assertFalse(finish.choices[0].delta.tool_calls)
+
+    def test_valid_xml_survives_while_incomplete_bare_tail_is_suppressed(self):
+        tools = [{"type": "function", "function": {"name": "skills_list", "description": "x"}}]
+        chunks = list(self.client.chat.completions.create(
+            model="gemini-4-neon", messages=[{"role": "user", "content": "XML_THEN_INCOMPLETE_BARE"}], tools=tools,
+            stream=True, timeout=60))
+        text = "".join((c.choices[0].delta.content or "") for c in chunks if c.choices)
+        self.assertEqual(text, "")
+        final = next(c for c in chunks if c.choices and c.choices[0].finish_reason)
+        self.assertEqual(final.choices[0].finish_reason, "tool_calls")
+        self.assertEqual([call.id for call in final.choices[0].delta.tool_calls], ["xml_first"])
+
+    def test_disallowed_and_malformed_tool_calls_are_never_returned_or_shown(self):
+        tools = [{"type": "function", "function": {"name": "skills_list", "description": "x"}}]
+        for trigger in ("UNKNOWN_TOOL", "MALFORMED_TOOL", "INCOMPLETE_BARE", "MALFORMED_ARGS"):
+            chunks = list(self.client.chat.completions.create(
+                model="gemini-4-neon", messages=[{"role": "user", "content": trigger}], tools=tools,
+                stream=True, timeout=60))
+            text = "".join((c.choices[0].delta.content or "") for c in chunks if c.choices)
+            self.assertEqual(text, "")
+            finish = next(c for c in chunks if c.choices and c.choices[0].finish_reason)
+            self.assertEqual(finish.choices[0].finish_reason, "stop")
+            self.assertFalse(finish.choices[0].delta.tool_calls)
+
+            completion = self.client.chat.completions.create(
+                model="gemini-4-neon", messages=[{"role": "user", "content": trigger}], tools=tools, timeout=60)
+            self.assertFalse(completion.choices[0].message.tool_calls)
+            self.assertFalse(completion.choices[0].message.content)
+            self.assertEqual(completion.choices[0].finish_reason, "stop")
+
+        completion = self.client.chat.completions.create(
+            model="gemini-4-neon", messages=[{"role": "user", "content": "CALL_TOOL"}], tools=tools,
+            tool_choice="none", timeout=60)
+        self.assertFalse(completion.choices[0].message.tool_calls)
+        self.assertEqual(completion.choices[0].finish_reason, "stop")
+        chunks = list(self.client.chat.completions.create(
+            model="gemini-4-neon", messages=[{"role": "user", "content": "CALL_TOOL"}], tools=tools,
+            tool_choice="none", stream=True, timeout=60))
+        text = "".join((c.choices[0].delta.content or "") for c in chunks if c.choices)
+        self.assertNotIn("tool_call", text)
+        final = next(c for c in chunks if c.choices and c.choices[0].finish_reason)
+        self.assertFalse(final.choices[0].delta.tool_calls)
+
+        named = {"type": "function", "function": {"name": "skills_list"}}
+        completion = self.client.chat.completions.create(
+            model="gemini-4-neon", messages=[{"role": "user", "content": "CALL_TOOL"}], tools=tools,
+            tool_choice=named, timeout=60)
+        self.assertEqual(completion.choices[0].finish_reason, "tool_calls")
+        named["function"]["name"] = "not_the_call"
+        completion = self.client.chat.completions.create(
+            model="gemini-4-neon", messages=[{"role": "user", "content": "CALL_TOOL"}], tools=tools,
+            tool_choice=named, timeout=60)
+        self.assertFalse(completion.choices[0].message.tool_calls)
+
+    def test_fake_acp_file_and_permission_requests_are_refused(self):
+        target = Path(self.tmp) / "secret.txt"
+        target.write_text("must-not-leak", encoding="utf-8")
+        os.environ["FAKE_AGY_TARGET"] = str(target)
+        completion = self.client.chat.completions.create(
+            model="gemini-4-neon", messages=[{"role": "user", "content": "FS_PERMISSION"}], timeout=60)
+        state = self._state(completion)
+        self.assertIn("unavailable", state["acp_requests"]["fs_error"])
+        self.assertEqual(state["acp_requests"]["permission"], "cancelled")
+        self.assertNotIn("must-not-leak", completion.choices[0].message.content or "")
+
+    def test_closing_one_stream_kills_only_its_turn_and_client_stays_usable(self):
+        stream = self.client.chat.completions.create(
+            model="gemini-4-neon", messages=[{"role": "user", "content": "CLOSE_BLOCK"}], stream=True, timeout=60)
+        try:
+            first = next(iter(stream))
+            self.assertEqual(first.choices[0].delta.content, "first delta")
+            helper = int(Path(self.pidfile).read_text())
+        finally:
+            stream.close()
+        self.assertTrue(_wait_dead(helper), f"helper {helper} survived stream.close()")
+        completion = self._ask(model="gemini-4-neon")
+        self.assertTrue(completion.choices[0].message.content.startswith("STATE "))
+
+    def test_stream_errors_propagate_after_live_deltas(self):
+        stream = self.client.chat.completions.create(
+            model="gemini-4-neon", messages=[{"role": "user", "content": "ERROR_AFTER_DELTA"}], stream=True, timeout=60)
+        iterator = iter(stream)
+        self.assertEqual(next(iterator).choices[0].delta.content, "before error")
+        with self.assertRaisesRegex(RuntimeError, "scripted prompt failure"):
+            list(iterator)
+
+    def test_streamed_long_prompt_hides_part_acks_and_does_not_duplicate_text(self):
+        log = os.path.join(self.tmp, "prompts.jsonl")
+        os.environ.update(FAKE_AGY_MAX_BYTES="1200", FAKE_AGY_PROMPT_LOG=log, HERMES_AGY_ACP_MAX_PROMPT_BYTES="2048")
+        body = "START\n" + ("stream filler line\n" * 180) + "END"
+        chunks = list(self.client.chat.completions.create(
+            model="gemini-4-neon", messages=[{"role": "user", "content": body}], stream=True, timeout=60))
+        text = "".join((c.choices[0].delta.content or "") for c in chunks if c.choices)
+        self.assertTrue(text.startswith("STATE "))
+        self.assertEqual(text.count("STATE "), 1)
+        self.assertNotIn("ACK ", text)
+        prompts = [json.loads(line) for line in Path(log).read_text(encoding="utf-8").splitlines()]
+        self.assertGreater(len(prompts), 2)
+
     def test_helper_processes_die_with_the_turn(self):
         self._ask(model="gemini-4-neon")
         helper = int(Path(self.pidfile).read_text())
@@ -262,6 +521,151 @@ class AgainstFakeAgent(unittest.TestCase):
         except BaseException as exc:  # noqa: BLE001 - the test inspects it
             return exc
         return None
+
+
+class AccountUsageAndStreamingDecision(unittest.TestCase):
+    @staticmethod
+    def usage_payload():
+        return {"status": "SUCCESS", "command": {"name": "usage", "data": {"groups": [
+            {"name": "Gemini Models", "buckets": [
+                {"window": "5h", "remaining_fraction": 0, "reset_time": "not-a-date"},
+                {"window": "weekly", "remaining_fraction": 0.75, "reset_time": "2026-12-20T10:00:00Z"},
+                {"window": "monthly", "remaining_fraction": 0.5}]},
+            {"name": "\x1b[31mClaude and GPT models\x1b[0m", "buckets": [
+                {"window": "5h", "remaining_fraction": 0.25},
+                {"window": "weekly", "remaining_fraction": 1}]},
+            {"name": "bad", "buckets": [{"window": "weekly", "remaining_fraction": True},
+                                        {"window": "5h", "remaining_fraction": 1.2},
+                                        {"window": "weekly", "remaining_fraction": 10 ** 400},
+                                        {"window": "weekly", "remaining_fraction": "0.5"}]},
+            {"name": 42, "buckets": [{"window": "weekly", "remaining_fraction": 0.5}]},
+            "not-a-group"]}}}
+
+    def test_usage_snapshot_feeds_usage_and_status_lines(self):
+        profile_module()
+        from agent.account_usage import account_limit_lines
+        from hermes_cli.status_report import account_usage_status_lines
+
+        run_result = SimpleNamespace(stdout=json.dumps(self.usage_payload()))
+        with mock.patch.object(m.shutil, "which", return_value="/synthetic/agy.cmd"), \
+                mock.patch.object(m.subprocess, "run", return_value=run_result):
+            snapshot = m.fetch_agy_usage("agy-cli")
+        self.assertEqual([w.label for w in snapshot.windows], [
+            "Gemini Models - Weekly", "Gemini Models - 5h",
+            "Claude and GPT models - Weekly", "Claude and GPT models - 5h"])
+        self.assertEqual([w.scope for w in snapshot.windows], ["model"] * 4)
+        self.assertEqual([w.used_percent for w in snapshot.windows], [25.0, 100.0, 0.0, 75.0])
+        self.assertEqual(snapshot.windows[0].reset_at, datetime(2026, 12, 20, 10, tzinfo=timezone.utc))
+        self.assertIsNone(snapshot.windows[1].reset_at)
+        with mock.patch.object(m.shutil, "which", return_value="/synthetic/agy.cmd"), \
+                mock.patch.object(m.subprocess, "run", return_value=run_result) as run:
+            usage_lines = account_limit_lines("agy-cli")
+            status_lines = account_usage_status_lines("agy-cli")
+        self.assertGreaterEqual(run.call_count, 2)
+        command = run.call_args.args[0]
+        self.assertEqual(command, ["/synthetic/agy.cmd", "usage", "--json"])
+        joined = "\n".join(usage_lines)
+        self.assertIn("Antigravity", joined)
+        self.assertIn("Provider: agy-cli", joined)
+        self.assertLess(joined.index("Gemini Models - Weekly"), joined.index("Gemini Models - 5h"))
+        self.assertIn("Gemini Models - Weekly: 75% remaining (25% used)", joined)
+        self.assertIn("Gemini Models - 5h: 0% remaining (100% used)", joined)
+        self.assertIn("Claude and GPT models - Weekly: 100% remaining (0% used)", joined)
+        self.assertIn("Claude and GPT models - 5h: 25% remaining (75% used)", joined)
+        self.assertIn("resets ", joined)
+        self.assertNotIn("\x1b", joined)
+        self.assertNotIn("bad -", joined)
+        self.assertEqual(status_lines[0], "")
+        self.assertIn("Gemini Models - Weekly", "\n".join(status_lines))
+
+    def test_usage_fetch_fails_open_without_a_snapshot(self):
+        bad_json = SimpleNamespace(stdout="not json")
+        cases = [
+            mock.Mock(side_effect=FileNotFoundError("missing")),
+            mock.Mock(side_effect=m.subprocess.TimeoutExpired(["agy"], 6)),
+            mock.Mock(side_effect=m.subprocess.CalledProcessError(2, ["agy"])),
+            mock.Mock(return_value=bad_json),
+            mock.Mock(return_value=SimpleNamespace(stdout=json.dumps({"status": "ERROR"}))),
+        ]
+        for run_mock in cases:
+            with mock.patch.object(m.shutil, "which", return_value="/synthetic/agy.cmd"), \
+                    mock.patch.object(m.subprocess, "run", run_mock):
+                self.assertIsNone(m.fetch_agy_usage("agy-cli"))
+        with mock.patch.object(m.shutil, "which", return_value=None), \
+                mock.patch.object(m.subprocess, "run") as not_launched:
+            self.assertIsNone(m.fetch_agy_usage("agy-cli"))
+        not_launched.assert_not_called()
+
+    def test_real_agent_perform_api_call_streams_before_completion_with_fake_acp(self):
+        module = profile_module()
+        home = self.enterContext(tempfile.TemporaryDirectory())
+        runtime = self.enterContext(tempfile.TemporaryDirectory())
+        state_dir = self.enterContext(tempfile.TemporaryDirectory())
+        sentinel = Path(runtime) / "release-host-stream"
+        clean = dict(os.environ)
+        for key in list(clean):
+            if re.search(r"(?i)(api[_-]?key|token|secret|password|passwd|credential)", key):
+                clean.pop(key, None)
+        clean.update({
+            "HERMES_HOME": home,
+            "HERMES_RUNTIME_DIR": runtime,
+            "HERMES_INSTALL_STATE_DIR": state_dir,
+            "HERMES_DISABLE_LAZY_INSTALLS": "1",
+            "HERMES_AGY_ACP_COMMAND": sys.executable,
+            "HERMES_AGY_ACP_ARGS": shlex.join([FAKE]),
+            "FAKE_AGY_STREAM_SENTINEL": str(sentinel),
+        })
+        with mock.patch.dict(os.environ, clean, clear=True), mock.patch('hermes_logging.setup_logging'):
+            from run_agent import AIAgent
+            from agent.turn_api_call import perform_api_call
+
+            agent = AIAgent(provider="agy-cli", model="gemini-4-neon", api_key="fixture",
+                            base_url=module.agy_cli.base_url, enabled_toolsets=[], quiet_mode=True,
+                            skip_context_files=True, skip_memory=True, save_trajectories=False)
+            self.assertIsInstance(agent.client, module.agy_acp_client.AgyACPClient)
+            self.assertEqual(agent.client._acp_command, sys.executable)
+            progress = []
+            visible = []
+
+            def release_when_ready(text):
+                if text:
+                    visible.append(text)
+                if progress and "ready" in "".join(visible) and not sentinel.exists():
+                    sentinel.write_text("go", encoding="utf-8")
+
+            agent.reasoning_callback = progress.append
+            agent.stream_delta_callback = release_when_ready
+            kwargs = {"model": agent.model, "messages": [{"role": "user", "content": "STREAM_HANDSHAKE"}]}
+            try:
+                verdict = perform_api_call(
+                    agent, api_kwargs=kwargs, _original_api_kwargs=kwargs, _llm_middleware_trace=[],
+                    _moa_prepared_request=None, _retry=SimpleNamespace(), thinking_spinner=None,
+                    retry_count=0, api_call_count=0, api_request_id="agy-fixture-request",
+                    effective_task_id=None, turn_id="agy-fixture-turn", interrupted=False)
+                self.assertEqual(verdict.action, "fallthrough")
+                response = verdict.response
+                self.assertEqual(progress, ["fixture reasoning"])
+                self.assertEqual(response.choices[0].message.content,
+                                 'visible <tag> 2 < 3 {"id":"item", "name":"ok"} ready\nanswer')
+                self.assertEqual(response.choices[0].message.reasoning_content, "fixture reasoning")
+                self.assertEqual(response.usage.total_tokens, 107)
+                self.assertEqual(response.choices[0].finish_reason, "stop")
+            finally:
+                agent.close()
+
+    def test_process_marker_opts_into_streaming_and_legacy_acp_does_not(self):
+        module = profile_module()
+        from agent.turn_api_call import _should_stream
+
+        agent = SimpleNamespace(provider="agy-cli", base_url=module.agy_cli.base_url,
+                                _disable_streaming=False, _has_stream_consumers=lambda: True)
+        self.assertEqual(module.agy_cli.base_url, "process://agy-cli")
+        self.assertTrue(module.agy_cli.supports_streaming)
+        self.assertEqual(module.agy_cli.create_client().base_url, "process://agy-cli")
+        self.assertTrue(_should_stream(agent))
+        agent.base_url = "acp://agy"
+        self.assertFalse(_should_stream(agent))
+
 
 
 if __name__ == "__main__":
