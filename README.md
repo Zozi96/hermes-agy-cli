@@ -19,7 +19,7 @@ Works on Windows, Linux and macOS. Requires Hermes 1.0.0 or later.
    hermes plugins install <owner>/hermes-agy-cli --enable
    ```
 
-   Any Git URL works too (`https://…`, `git@…`, or `file:///path/to/clone` for a local copy). Update later with `hermes plugins update agy-cli`.
+   Any Git URL works too (`https://…`, `git@…`, or a local clone: `file:///path/to/clone` on Linux and macOS, `file://C:/path/to/clone` on Windows). Update later with `hermes plugins update agy-cli`.
 
 3. Use it:
 
