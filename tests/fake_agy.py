@@ -4,12 +4,14 @@ Speaks the slice of ACP the plugin uses and reports what it saw, so tests can as
 the reply text is ``STATE <json>`` with the selected model, thought_level and whether
 ``OPENAI_API_KEY`` leaked into the child. A prompt containing ``CALL_TOOL`` answers with a
 Hermes ``<tool_call>`` block. With ``FAKE_AGY_CHILD_PIDFILE`` set it starts a long-lived helper
-process (like agy's own helpers) and writes its pid there; ``FAKE_AGY_HANG=1`` makes
-``session/prompt`` never answer.
+Process (like agy's own helpers) and writes its pid there; ``FAKE_AGY_HANG=1`` makes
+``session/prompt`` never answer. ``FAKE_AGY_PROMPT_LOG`` appends every prompt text to that file
+(one JSON string per line); ``FAKE_AGY_MAX_BYTES`` cuts longer prompts the way agy does.
 """
 
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -51,9 +53,19 @@ for line in sys.stdin:
         if os.environ.get("FAKE_AGY_HANG") == "1":
             time.sleep(600)
         text = params["prompt"][0]["text"]
+        cap = int(os.environ.get("FAKE_AGY_MAX_BYTES") or 0)
+        if cap and len(text.encode("utf-8")) > cap:
+            raw = text.encode("utf-8")
+            text = raw[:cap].decode("utf-8", "ignore") + f"<truncated {len(raw) - cap} bytes>"
+        if os.environ.get("FAKE_AGY_PROMPT_LOG"):
+            with open(os.environ["FAKE_AGY_PROMPT_LOG"], "a", encoding="utf-8") as fh:
+                fh.write(json.dumps(text) + "\n")
         seen = dict(state, leaked_secret=bool(os.environ.get("OPENAI_API_KEY")),
                     auto_update_off=os.environ.get("AGY_CLI_DISABLE_AUTO_UPDATE") == "true")
         reply = f"STATE {json.dumps(seen)}"
+        ack = re.search(r"Reply only: (ACK \d+)\]", text)
+        if ack:
+            reply = ack.group(1)
         if "CALL_TOOL" in text:
             call = {"id": "call_1", "type": "function", "function": {"name": "skills_list", "arguments": "{}"}}
             reply = f"<tool_call>{json.dumps(call)}</tool_call>"

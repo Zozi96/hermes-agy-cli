@@ -43,6 +43,7 @@ Hermes' reasoning effort (`--reasoning`, `agent.reasoning_effort`) becomes agy's
 |---|---|
 | `HERMES_AGY_ACP_COMMAND` / `AGY_CLI_PATH` | Path to the `agy` binary |
 | `HERMES_AGY_ACP_ARGS` | Replaces the argv tail (default `acp`) |
+| `HERMES_AGY_ACP_MAX_PROMPT_BYTES` | Largest prompt sent as one message (default `160000`) |
 
 Set them where the Hermes backend runs (its `.env` or service environment). A shell export reaches only a Hermes process started from that shell.
 
@@ -52,6 +53,7 @@ Set them where the Hermes backend runs (its `.env` or service environment). A sh
 - Hermes tools travel as `<tool_call>` blocks. Hermes declines agy's permission requests for its own tools.
 - On finish, timeout or interrupt the plugin stops agy and every helper it started: `taskkill /T /F` on Windows, the process group (`SIGTERM`, then `SIGKILL`) on Linux and macOS.
 - Hermes receives the token usage agy reports for each prompt.
+- agy keeps only the first ~191 KB of a single prompt and replaces the rest with `<truncated N bytes>`, which drops the newest messages of a long conversation. Prompts over 160 KB therefore go out as consecutive messages in the same agy session: each early part asks the model to reply `ACK`, and the last part asks it to answer the whole request. Each extra part costs one short model call; the reported usage is the sum.
 
 ## Name
 

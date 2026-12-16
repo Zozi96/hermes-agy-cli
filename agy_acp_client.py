@@ -48,6 +48,11 @@ _HERMES_LADDER = ("minimal", "low", "medium", "high", "xhigh", "max")
 _EFFORT_SUFFIXES = tuple(sorted(AGY_EFFORTS, key=len, reverse=True))  # "-xhigh" before "-high"
 _FINISH_REASONS = {"end_turn": "stop", "max_tokens": "length", "max_turn_requests": "length", "refusal": "content_filter"}
 # Fallback scrub when Hermes' env policy cannot be imported: provider keys and anything secret-shaped.
+# agy cuts one session/prompt past ~191 KB of text and keeps only the head ("<truncated N bytes>"),
+# which drops the newest messages of a long Hermes transcript. Longer prompts go out in parts.
+DEFAULT_MAX_PROMPT_BYTES = 160_000
+_MIN_PROMPT_BYTES = 2_048
+_PART_HEADER_RESERVE = 400
 _SECRET_NAME = re.compile(r"(?i)(api[_-]?key|token|secret|password|passwd|credential|private[_-]?key)")
 
 
@@ -152,6 +157,75 @@ def _usage(raw: Any) -> Any:
             cached_tokens=count("cachedReadTokens"), cache_write_tokens=count("cachedWriteTokens")),
         completion_tokens_details=SimpleNamespace(reasoning_tokens=count("thoughtTokens")),
     )
+
+
+def _sum_usage(raws: list[Any]) -> dict[str, int]:
+    total: dict[str, int] = {}
+    for raw in raws:
+        for key, value in (raw if isinstance(raw, dict) else {}).items():
+            if isinstance(value, (int, float)):
+                total[key] = total.get(key, 0) + int(value)
+    return total
+
+
+# ── long prompts ──────────────────────────────────────────────────────────
+def max_prompt_bytes() -> int:
+    """Largest prompt (UTF-8 bytes) sent as one ``session/prompt``; ``HERMES_AGY_ACP_MAX_PROMPT_BYTES`` overrides."""
+    raw = os.environ.get("HERMES_AGY_ACP_MAX_PROMPT_BYTES", "").strip()
+    try:
+        value = int(raw) if raw else DEFAULT_MAX_PROMPT_BYTES
+    except ValueError:
+        value = DEFAULT_MAX_PROMPT_BYTES
+    return max(value, _MIN_PROMPT_BYTES)
+
+
+def _utf8_len(text: str) -> int:
+    return len(text.encode("utf-8"))
+
+
+def split_prompt(text: str, limit: int) -> list[str]:
+    """Cut ``text`` into pieces of at most ``limit`` UTF-8 bytes, at line breaks when it can.
+
+    Joining the pieces gives back ``text`` exactly.
+    """
+    if _utf8_len(text) <= limit:
+        return [text]
+    parts: list[str] = []
+    current: list[str] = []
+    size = 0
+
+    def flush() -> None:
+        nonlocal current, size
+        if current:
+            parts.append("".join(current))
+        current, size = [], 0
+
+    for line in text.splitlines(keepends=True):
+        length = _utf8_len(line)
+        if length > limit:  # one huge line (a minified tool result): cut it by characters
+            flush()
+            while line:
+                piece = line[:limit]
+                while _utf8_len(piece) > limit:
+                    piece = piece[:-max(1, (_utf8_len(piece) - limit) // 4)]
+                parts.append(piece)
+                line = line[len(piece):]
+            continue
+        if size + length > limit:
+            flush()
+        current.append(line)
+        size += length
+    flush()
+    return parts
+
+
+def _part_header(index: int, count: int) -> str:
+    if index < count:
+        return (f"[agy-cli: part {index} of {count} of one Hermes request. agy truncates a single long message, "
+                "so the request arrives in parts. Read this part, do not act on it and call no tools. "
+                f"Reply only: ACK {index}]\n")
+    return (f"[agy-cli: part {count} of {count}, the last part. Parts 1-{count - 1} are the previous messages. "
+            f"Treat parts 1-{count} as one message and respond to it now.]\n")
 
 
 # ── process environment ───────────────────────────────────────────────────
@@ -305,11 +379,26 @@ class AgyACPClient(ACPClient):
                     logger.warning("%s thought_level %r failed; using the session default: %s", self.label, effort, exc)
             elif effort:
                 logger.warning("%s does not offer thought_level %r; using the session default.", self.label, effort)
+            limit = max_prompt_bytes()
+            parts = split_prompt(prompt_text, limit - _PART_HEADER_RESERVE) if _utf8_len(prompt_text) > limit else [prompt_text]
+            if len(parts) > 1:
+                logger.info("%s prompt is %d bytes, over the %d-byte single-message limit; sending it in %d parts",
+                            self.label, _utf8_len(prompt_text), limit, len(parts))
+            usages: list[Any] = []
+            for index, part in enumerate(parts[:-1], 1):
+                if self._cancelled:
+                    raise RuntimeError("Antigravity ACP request was cancelled.")
+                ack = request("session/prompt", {"sessionId": session_id, "prompt": [
+                    {"type": "text", "text": _part_header(index, len(parts)) + part}]}, text_parts=[], reasoning_parts=[])
+                usages.append(ack.get("usage") if isinstance(ack, dict) else None)
+            final = parts[-1] if len(parts) == 1 else _part_header(len(parts), len(parts)) + parts[-1]
             text_parts: list[str] = []
             reasoning_parts: list[str] = []
-            result = request("session/prompt", {"sessionId": session_id, "prompt": [{"type": "text", "text": prompt_text}]},
+            result = request("session/prompt", {"sessionId": session_id, "prompt": [{"type": "text", "text": final}]},
                              text_parts=text_parts, reasoning_parts=reasoning_parts)
-            turn.result = result if isinstance(result, dict) else {}
+            turn.result = dict(result) if isinstance(result, dict) else {}
+            if usages:
+                turn.result["usage"] = _sum_usage([*usages, turn.result.get("usage")])
             return "".join(text_parts), "".join(reasoning_parts)
 
     def _create_chat_completion(self, *, stream: bool = False, **kwargs: Any) -> Any:

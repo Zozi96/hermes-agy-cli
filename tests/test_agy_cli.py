@@ -68,6 +68,14 @@ class PureHelpers(unittest.TestCase):
         self.assertEqual(m.split_model_id("other-low", fams), ("other-low", None))
         self.assertEqual(m.split_model_id("agy-cli", fams), (None, None))
 
+    def test_split_prompt_round_trips_within_the_limit(self):
+        text = "".join(f"línea {i}: {'ñ' * (i % 50)}\n" for i in range(400)) + "x" * 5000 + "\nfin"
+        parts = m.split_prompt(text, 1000)
+        self.assertGreater(len(parts), 1)
+        self.assertEqual("".join(parts), text)
+        self.assertTrue(all(len(p.encode("utf-8")) <= 1000 for p in parts))
+        self.assertEqual(m.split_prompt("short", 1000), ["short"])
+
     def test_normalize_effort(self):
         self.assertEqual([m.normalize_effort(e) for e in ("none", "minimal", "low", "high", "max", "", "weird")],
                          [None, "low", "low", "high", "xhigh", None, None])
@@ -77,7 +85,9 @@ class AgainstFakeAgent(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
         self.pidfile = os.path.join(self.tmp, "helper.pid")
-        self._env = {k: os.environ.get(k) for k in ("OPENAI_API_KEY", "FAKE_AGY_CHILD_PIDFILE", "FAKE_AGY_HANG")}
+        self._env = {k: os.environ.get(k) for k in ("OPENAI_API_KEY", "FAKE_AGY_CHILD_PIDFILE", "FAKE_AGY_HANG",
+                                                 "FAKE_AGY_MAX_BYTES", "FAKE_AGY_PROMPT_LOG",
+                                                 "HERMES_AGY_ACP_MAX_PROMPT_BYTES")}
         os.environ["OPENAI_API_KEY"] = "sk-test-not-real"
         os.environ["FAKE_AGY_CHILD_PIDFILE"] = self.pidfile
         os.environ.pop("FAKE_AGY_HANG", None)
@@ -129,6 +139,24 @@ class AgainstFakeAgent(unittest.TestCase):
         chunks = list(self._ask(model="gemini-4-neon", stream=True))
         self.assertTrue(chunks[0].choices[0].delta.content.startswith("STATE "))
         self.assertEqual(chunks[-1].usage.total_tokens, 107)
+
+    def test_long_prompt_arrives_whole_in_parts(self):
+        log = os.path.join(self.tmp, "prompts.jsonl")
+        os.environ.update(FAKE_AGY_MAX_BYTES="4000", FAKE_AGY_PROMPT_LOG=log, HERMES_AGY_ACP_MAX_PROMPT_BYTES="3000")
+        body = "START-WORD\n" + "".join(f"filler {i} añadido\n" for i in range(1500)) + "END-WORD"
+        completion = self.client.chat.completions.create(
+            model="gemini-4-neon", messages=[{"role": "user", "content": body}], timeout=60)
+        self.assertTrue(completion.choices[0].message.content.startswith("STATE "))
+        prompts = [json.loads(line) for line in Path(log).read_text(encoding="utf-8").splitlines()]
+        self.assertGreater(len(prompts), 2)
+        self.assertFalse(any("<truncated" in p for p in prompts), "a part exceeded the agent's cap")
+        self.assertTrue(all(len(p.encode("utf-8")) <= 3000 for p in prompts))
+        joined = "".join(p.split("]\n", 1)[1] for p in prompts)
+        self.assertIn(body, joined)
+        self.assertLess(joined.index("START-WORD"), joined.index("filler 750 "))
+        self.assertLess(joined.index("filler 750 "), joined.index("END-WORD"))
+        self.assertEqual(completion.usage.prompt_tokens, 100 * len(prompts))
+        self.assertEqual(completion.usage.completion_tokens, 7 * len(prompts))
 
     def test_helper_processes_die_with_the_turn(self):
         self._ask(model="gemini-4-neon")
