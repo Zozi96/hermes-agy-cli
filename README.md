@@ -4,7 +4,7 @@
 
 # agy-cli: Antigravity as a Hermes model provider
 
-A [Hermes Agent](https://github.com/NousResearch/hermes-agent) model-provider plugin that runs Google Antigravity through its CLI. Hermes starts `agy acp` for each request and talks to it over the Agent Client Protocol on stdin/stdout. The CLI's own login (`agy login`) supplies the account, so you need no API key.
+A [Hermes Agent](https://github.com/NousResearch/hermes-agent) model-provider plugin that runs Google Antigravity through its CLI. Hermes talks to `agy acp` over the Agent Client Protocol on stdin/stdout. The CLI's own login (`agy login`) supplies the account, so you need no API key.
 
 Works on Windows, Linux and macOS. Requires Hermes 1.0.0 or later.
 
@@ -60,7 +60,8 @@ Streaming is real streaming on Hermes versions with the `process://` external-pr
 | `HERMES_AGY_ACP_COMMAND` / `AGY_CLI_PATH` | Path to the `agy` binary |
 | `HERMES_AGY_ACP_ARGS` | Replaces the argv tail (default `acp`) |
 | `HERMES_AGY_ACP_MAX_PROMPT_BYTES` | Largest prompt sent as one message (default `160000`) |
-| `HERMES_AGY_ACP_TIMING` | Set to `1` to log per-phase timings (spawn, session setup, ACK parts, prompt, turn total) |
+| `HERMES_AGY_ACP_REUSE` | Set to `0`, `false`, `no` or `off` to disable scoped ACP session continuation (default on) |
+| `HERMES_AGY_ACP_TIMING` | Set to `1` to log numeric per-phase metrics (spawn, setup, reuse flag, bytes/parts, ACK and prompt durations, turn total) |
 
 Set them where the Hermes backend runs (its `.env` or service environment). A shell export reaches only a Hermes process started from that shell.
 
@@ -71,6 +72,7 @@ Set them where the Hermes backend runs (its `.env` or service environment). A sh
 - `--dangerously-skip-permissions` is stripped from the ACP arguments if it appears there (for example via `HERMES_AGY_ACP_ARGS`): it auto-approves native agy tools and would bypass Hermes' approvals entirely.
 - Hermes tools travel as `<tool_call>` blocks. Inside these tags the plugin asks agy for `function.arguments` as a JSON object to avoid double escaping and retries. Untagged calls still require a JSON string. For `execute_code`, the plugin suggests a separate `print()` for blank lines. Direct ACP file and permission requests are refused, so approvals belong to Hermes.
 - Reply text that talks about the model's own output rules (a leaked thought such as "Empty! Wait — make sure I don't output extra prose after `<tool_call>`") goes to the reasoning channel instead of the chat message, and the tool call still parses. Real preambles ("I'll read the file first.") stay visible.
+- Within one Hermes conversation, a completed tool-call round can keep its `agy acp` child and ACP session parked for up to 90 seconds. The next round continues it only when Hermes supplies the same opaque conversation scope and the model, effort, tool schemas, prior transcript digest and tool-call ids all match; then the wire prompt carries only the new labelled tool results and a fresh nonce. Any mismatch, context compression, changed model/effort/tools, dead child, interrupted stream, timeout, cancellation or malformed/unusable transcript falls back to a fresh session and full resend. The plugin never keeps message contents in the parked channel, only the boundary digest and call ids. This continuation is on by default; `HERMES_AGY_ACP_REUSE=0` (or `false`/`no`/`off`) disables it.
 - On finish, timeout or interrupt the plugin stops agy and every helper it started: `taskkill /T /F` on Windows, the process group (`SIGTERM`, then `SIGKILL`) on Linux and macOS.
 - Hermes receives the token usage agy reports for each prompt.
 - agy keeps only the first ~191 KB of a single prompt and replaces the rest with `<truncated N bytes>`, which drops the newest messages of a long conversation. Prompts over 160 KB therefore go out as consecutive messages in the same agy session: each early part asks the model to reply `ACK`, and the last part asks it to answer the whole request. Each extra part costs one short model call; reported prompt tokens come from the final part (the real context size) while output and reasoning tokens are summed across parts.

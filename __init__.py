@@ -7,6 +7,7 @@ shape Hermes expects. Auth comes from the CLI's own login (``agy login``), never
 
 from __future__ import annotations
 
+import hashlib
 from typing import Any
 
 from providers import register_provider
@@ -53,11 +54,25 @@ class AgyACPProfile(ProviderProfile):
         return AGY_EFFORTS
 
     def build_api_kwargs_extras(self, *, reasoning_config: dict | None = None, **context: Any) -> tuple[dict, dict]:
-        """Hand Hermes' effort to the client, which applies it as agy's ``thought_level``."""
+        """Hand Hermes' effort to the client and scope ACP reuse to this Hermes conversation."""
         from .agy_acp_client import normalize_effort
 
-        effort = normalize_effort(_requested_effort(reasoning_config))
-        return ({}, {"reasoning_effort": effort}) if effort else ({}, {})
+        top_level: dict[str, Any] = {}
+        if effort := normalize_effort(_requested_effort(reasoning_config)):
+            top_level["reasoning_effort"] = effort
+        session_id = context.get("session_id")
+        if isinstance(session_id, str) and session_id.strip():
+            try:
+                from hermes_constants import get_hermes_home
+
+                home = str(get_hermes_home() or "")
+            except Exception:
+                home = ""
+            if home:
+                # The opaque scope ties reuse to one conversation in one profile home without
+                # putting either identifier on the model-facing wire.
+                top_level["agy_session_scope"] = hashlib.sha256(f"{home}\0{session_id}".encode()).hexdigest()
+        return {}, top_level
 
     def get_model_context_length(self, model: str) -> int | None:
         text = str(model or "")

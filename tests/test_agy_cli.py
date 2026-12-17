@@ -8,6 +8,7 @@ hermes-agent checkout or install dir when it is not importable already:
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import os
@@ -190,10 +191,13 @@ class AgainstFakeAgent(unittest.TestCase):
         self.pidfile = os.path.join(self.tmp, "helper.pid")
         self._env = {k: os.environ.get(k) for k in ("OPENAI_API_KEY", "FAKE_AGY_CHILD_PIDFILE", "FAKE_AGY_HANG",
                                                  "FAKE_AGY_MAX_BYTES", "FAKE_AGY_PROMPT_LOG", "FAKE_AGY_MODE",
-                                                 "HERMES_AGY_ACP_MAX_PROMPT_BYTES", "FAKE_AGY_STREAM_SENTINEL", "FAKE_AGY_TARGET")}
+                                                 "HERMES_AGY_ACP_MAX_PROMPT_BYTES", "FAKE_AGY_STREAM_SENTINEL", "FAKE_AGY_TARGET",
+                                                 "HERMES_AGY_ACP_REUSE", "FAKE_AGY_NO_HIGH_AFTER_MODEL")}
         os.environ["OPENAI_API_KEY"] = "sk-test-not-real"
         os.environ["FAKE_AGY_CHILD_PIDFILE"] = self.pidfile
         os.environ.pop("FAKE_AGY_HANG", None)
+        os.environ.pop("HERMES_AGY_ACP_REUSE", None)
+        os.environ.pop("FAKE_AGY_NO_HIGH_AFTER_MODEL", None)
         self.client = m.AgyACPClient(command=sys.executable, args=[FAKE], acp_cwd=self.tmp)
 
     def tearDown(self):
@@ -596,6 +600,314 @@ class AgainstFakeAgent(unittest.TestCase):
         self.assertTrue(_wait_dead(helper), f"helper {helper} survived cancel()")
 
     @staticmethod
+    def _tools(description="x"):
+        return [{"type": "function", "function": {"name": "skills_list", "description": description}}]
+
+    @staticmethod
+    def _assistant_row(completion):
+        message = completion.choices[0].message
+        return {"role": "assistant", "content": message.content or "", "tool_calls": [
+            {"id": call.id, "type": "function",
+             "function": {"name": call.function.name, "arguments": call.function.arguments}}
+            for call in message.tool_calls]}
+
+    def test_consecutive_tool_rounds_reuse_the_scoped_acp_child(self):
+        log = Path(self.tmp) / "prompts.jsonl"
+        os.environ["FAKE_AGY_PROMPT_LOG"] = str(log)
+        user = {"role": "user", "content": "CALL_TOOL ORIGINAL_USER_MARKER " + "padding" * 400}
+        kwargs = {"model": "gemini-4-carbon-low", "tools": self._tools(), "timeout": 60,
+                  "agy_session_scope": "conversation-scope"}
+
+        first = self.client.chat.completions.create(messages=[user], **kwargs)
+        self.assertIsNotNone(self.client._idle)
+        self.assertFalse(self.client.is_closed)
+        helper = int(Path(self.pidfile).read_text())
+        assistant1 = self._assistant_row(first)
+        call1 = first.choices[0].message.tool_calls[0].id
+        tool1 = {"role": "tool", "tool_call_id": call1, "content": "first-result CALL_TOOL"}
+
+        second = self.client.chat.completions.create(messages=[user, assistant1, tool1], **kwargs)
+        self.assertIsNotNone(self.client._idle)
+        self.assertFalse(self.client.is_closed)
+        self.assertEqual(int(Path(self.pidfile).read_text()), helper)
+        assistant2 = self._assistant_row(second)
+        call2 = second.choices[0].message.tool_calls[0].id
+        tool2 = {"role": "tool", "tool_call_id": call2, "content": "second-result"}
+
+        third = self.client.chat.completions.create(messages=[user, assistant1, tool1, assistant2, tool2], **kwargs)
+        state = self._state(third)
+        self.assertEqual((state["model"], state["thought_level"]), ("gemini-4-carbon", "low"))
+        self.assertTrue(_wait_dead(helper), f"helper {helper} survived the final round")
+        prompts = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(len(prompts), 3)
+        nonce = re.compile(r'"_agy_nonce":\s*"([0-9a-f]+)"')
+        nonces = [nonce.search(prompt).group(1) for prompt in prompts]
+        self.assertEqual(len(set(nonces)), 3)
+        first_size = len(prompts[0].encode("utf-8"))
+        self.assertLess(len(prompts[1].encode("utf-8")) * 3, first_size)
+        self.assertLess(len(prompts[2].encode("utf-8")) * 3, first_size)
+        for prompt in prompts[1:]:
+            self.assertNotIn("ORIGINAL_USER_MARKER", prompt)
+            self.assertNotIn("Available tools (OpenAI function schema)", prompt)
+            self.assertIn("Continue the same Hermes request using only these new tool results", prompt)
+        self.assertIn(f"Result of Hermes tool skills_list (call id {call1}):", prompts[1])
+        self.assertIn("first-result", prompts[1])
+        self.assertNotIn("second-result", prompts[1])
+        self.assertIn(f"Result of Hermes tool skills_list (call id {call2}):", prompts[2])
+        self.assertIn("second-result", prompts[2])
+        self.assertNotIn("first-result", prompts[2])
+
+    def test_continuation_invalidation_matrix_falls_back_to_full_resend(self):
+        kinds = ("changed_scope", "changed_model", "changed_tools", "changed_effort", "mutated_prefix",
+                 "compacted_prefix", "mismatched_id", "missing_id", "duplicate_ids", "disabled_reuse", "missing_scope")
+        for kind in kinds:
+            with self.subTest(kind=kind):
+                log = Path(self.tmp) / f"prompts-{kind}.jsonl"
+                os.environ["FAKE_AGY_PROMPT_LOG"] = str(log)
+                client = m.AgyACPClient(command=sys.executable, args=[FAKE], acp_cwd=self.tmp)
+                try:
+                    trigger = "MULTI_TOOL matrix-user" if kind == "duplicate_ids" else "CALL_TOOL matrix-user"
+                    user = {"role": "user", "content": trigger}
+                    tools = self._tools()
+                    first_kwargs = {"model": "gemini-4-neon", "tools": tools, "timeout": 60,
+                                    "reasoning_effort": "low", "agy_session_scope": "scope"}
+                    first = client.chat.completions.create(messages=[user], **first_kwargs)
+                    assistant = self._assistant_row(first)
+                    ids = [call["id"] for call in assistant["tool_calls"]]
+                    if kind == "duplicate_ids":
+                        tail = [{"role": "tool", "tool_call_id": ids[0], "content": "one"},
+                                {"role": "tool", "tool_call_id": ids[0], "content": "two"}]
+                    else:
+                        tail = [{"role": "tool", "tool_call_id": ids[0], "content": "result"}]
+                    if kind == "mismatched_id":
+                        tail[0]["tool_call_id"] = "different-call"
+                    if kind == "missing_id":
+                        tail[0].pop("tool_call_id")
+                    wire_user = dict(user)
+                    if kind == "mutated_prefix":
+                        wire_user["content"] = trigger + " mutated"
+                    messages = [wire_user, assistant, *tail]
+                    if kind == "compacted_prefix":
+                        messages = [{"role": "user", "content": "matrix-user compacted summary"}, assistant, *tail]
+                    second_kwargs = dict(first_kwargs)
+                    if kind == "changed_scope":
+                        second_kwargs["agy_session_scope"] = "other-scope"
+                    elif kind == "changed_model":
+                        second_kwargs["model"] = "gemini-4-carbon"
+                    elif kind == "changed_tools":
+                        second_kwargs["tools"] = self._tools("changed schema")
+                    elif kind == "changed_effort":
+                        second_kwargs["reasoning_effort"] = "medium"
+                    elif kind == "disabled_reuse":
+                        os.environ["HERMES_AGY_ACP_REUSE"] = "0"
+                    elif kind == "missing_scope":
+                        second_kwargs.pop("agy_session_scope")
+                    client.chat.completions.create(messages=messages, **second_kwargs)
+                    prompts = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+                    self.assertGreaterEqual(len(prompts), 2)
+                    self.assertIn("matrix-user", prompts[1])
+                    self.assertIn("Available tools (OpenAI function schema)", prompts[1])
+                finally:
+                    os.environ.pop("HERMES_AGY_ACP_REUSE", None)
+                    client.close()
+
+    def test_dead_idle_child_falls_back_to_a_fresh_session(self):
+        log = Path(self.tmp) / "prompts.jsonl"
+        os.environ["FAKE_AGY_PROMPT_LOG"] = str(log)
+        kwargs = {"model": "gemini-4-neon", "tools": self._tools(), "timeout": 60, "agy_session_scope": "scope"}
+        user = {"role": "user", "content": "CALL_TOOL dead-idle"}
+        first = self.client.chat.completions.create(messages=[user], **kwargs)
+        saved = self.client._idle
+        self.assertIsNotNone(saved)
+        m.kill_process_tree(saved.proc)
+        self.assertIsNotNone(saved.proc.poll())
+        assistant = self._assistant_row(first)
+        call_id = first.choices[0].message.tool_calls[0].id
+        tool = {"role": "tool", "tool_call_id": call_id, "content": "result"}
+        completion = self.client.chat.completions.create(messages=[user, assistant, tool], **kwargs)
+        self.assertEqual(completion.choices[0].finish_reason, "tool_calls")
+        prompts = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+        self.assertIn("dead-idle", prompts[1])
+        self.assertIn("Available tools (OpenAI function schema)", prompts[1])
+
+    def test_idle_ttl_tears_down_the_parked_child_and_helper(self):
+        with mock.patch.object(m, "_IDLE_SECONDS", 0.2):
+            first = self.client.chat.completions.create(
+                model="gemini-4-neon", messages=[{"role": "user", "content": "CALL_TOOL"}],
+                tools=self._tools(), timeout=60, agy_session_scope="scope")
+            self.assertTrue(first.choices[0].message.tool_calls)
+            self.assertIsNotNone(self.client._idle)
+            helper = int(Path(self.pidfile).read_text())
+            deadline = time.monotonic() + 4
+            while self.client._idle is not None and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertIsNone(self.client._idle)
+            self.assertTrue(_wait_dead(helper), f"helper {helper} survived idle expiry")
+
+    def test_cancel_and_close_drain_a_parked_child_and_helper(self):
+        for action in ("cancel", "close"):
+            with self.subTest(action=action):
+                client = m.AgyACPClient(command=sys.executable, args=[FAKE], acp_cwd=self.tmp)
+                try:
+                    completion = client.chat.completions.create(
+                        model="gemini-4-neon", messages=[{"role": "user", "content": "CALL_TOOL"}],
+                        tools=self._tools(), timeout=60, agy_session_scope="scope")
+                    self.assertTrue(completion.choices[0].message.tool_calls)
+                    self.assertIsNotNone(client._idle)
+                    helper = int(Path(self.pidfile).read_text())
+                    getattr(client, action)()
+                    self.assertIsNone(client._idle)
+                    self.assertTrue(_wait_dead(helper), f"helper {helper} survived {action}()")
+                finally:
+                    client.close()
+
+    def test_idle_teardown_leaves_a_concurrent_active_sibling_alive(self):
+        sentinel = Path(self.tmp) / "release-stream"
+        os.environ["FAKE_AGY_STREAM_SENTINEL"] = str(sentinel)
+        stream = self.client.chat.completions.create(
+            model="gemini-4-neon", messages=[{"role": "user", "content": "STREAM_FORM"}],
+            tools=[{"type": "function", "function": {"name": "clarify"}}], stream=True, timeout=60)
+        iterator = iter(stream)
+        self.assertEqual(next(iterator).choices[0].delta.reasoning_content, "client-visible summary ")
+        self.assertEqual(next(iterator).choices[0].delta.content, "Choosing ")
+        try:
+            with mock.patch.object(m, "_IDLE_SECONDS", 0.2):
+                parked = self.client.chat.completions.create(
+                    model="gemini-4-neon", messages=[{"role": "user", "content": "CALL_TOOL"}],
+                    tools=self._tools(), timeout=60, agy_session_scope="scope")
+                self.assertTrue(parked.choices[0].message.tool_calls)
+                self.assertIsNotNone(self.client._idle)
+                deadline = time.monotonic() + 4
+                while self.client._idle is not None and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                self.assertIsNone(self.client._idle)
+            with self.client._active_process_lock:
+                active = list(self.client._active_processes)
+            self.assertEqual(len(active), 1)
+            self.assertIsNone(active[0].poll(), "idle teardown killed the concurrent active sibling")
+        finally:
+            stream.close()
+
+    def test_finished_stream_parks_only_after_the_final_completion_is_consumed(self):
+        sentinel = Path(self.tmp) / "release-stream"
+        os.environ["FAKE_AGY_STREAM_SENTINEL"] = str(sentinel)
+        stream = self.client.chat.completions.create(
+            model="gemini-4-neon", messages=[{"role": "user", "content": "STREAM_FORM"}],
+            tools=[{"type": "function", "function": {"name": "clarify"}}], stream=True, timeout=60,
+            agy_session_scope="scope")
+        iterator = iter(stream)
+        self.assertEqual(next(iterator).choices[0].delta.reasoning_content, "client-visible summary ")
+        self.assertEqual(next(iterator).choices[0].delta.content, "Choosing ")
+        self.assertIsNone(self.client._idle)
+        sentinel.write_text("go", encoding="utf-8")
+        chunks = list(iterator)
+        final = next(chunk for chunk in chunks if chunk.choices and chunk.choices[0].finish_reason)
+        self.assertEqual(final.choices[0].finish_reason, "tool_calls")
+        self.assertIsNotNone(self.client._idle)
+        self.assertFalse(self.client.is_closed)
+
+    def test_streamed_preamble_matches_the_continuation_digest(self):
+        log = Path(self.tmp) / "prompts.jsonl"
+        sentinel = Path(self.tmp) / "release-stream"
+        os.environ.update(FAKE_AGY_PROMPT_LOG=str(log), FAKE_AGY_STREAM_SENTINEL=str(sentinel))
+        tools = [{"type": "function", "function": {"name": "clarify", "description": "Ask."}}]
+        user = {"role": "user", "content": "STREAM_FORM"}
+        kwargs = {"model": "gemini-4-neon", "tools": tools, "timeout": 60, "agy_session_scope": "scope"}
+        stream = self.client.chat.completions.create(messages=[user], stream=True, **kwargs)
+        iterator = iter(stream)
+        first, second = next(iterator), next(iterator)
+        self.assertEqual(second.choices[0].delta.content, "Choosing ")
+        sentinel.write_text("go", encoding="utf-8")
+        chunks = [first, second, *list(iterator)]
+        self.assertIsNotNone(self.client._idle)
+        visible = "".join((chunk.choices[0].delta.content or "") for chunk in chunks if chunk.choices)
+        self.assertEqual(visible, "Choosing ")
+        final = next(chunk for chunk in chunks if chunk.choices and chunk.choices[0].finish_reason)
+        call = final.choices[0].delta.tool_calls[0]
+        assistant_call = {"id": call.id, "type": "function",
+                          "function": {"name": call.function.name, "arguments": call.function.arguments}}
+        assistant = {"role": "assistant", "content": visible.strip(), "tool_calls": [assistant_call]}
+        tool = {"role": "tool", "tool_call_id": call.id, "content": "preamble-result"}
+
+        completion = self.client.chat.completions.create(messages=[user, assistant, tool], **kwargs)
+        self.assertTrue(completion.choices[0].message.content.startswith("STATE "))
+        prompts = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(len(prompts), 2)
+        self.assertNotIn("STREAM_FORM", prompts[1])
+        self.assertNotIn("Available tools (OpenAI function schema)", prompts[1])
+        self.assertIn("preamble-result", prompts[1])
+
+    def test_interrupted_stream_never_parks_a_channel(self):
+        sentinel = Path(self.tmp) / "release-stream"
+        os.environ["FAKE_AGY_STREAM_SENTINEL"] = str(sentinel)
+        stream = self.client.chat.completions.create(
+            model="gemini-4-neon", messages=[{"role": "user", "content": "STREAM_FORM"}],
+            tools=[{"type": "function", "function": {"name": "clarify"}}], stream=True, timeout=60,
+            agy_session_scope="scope")
+        iterator = iter(stream)
+        self.assertEqual(next(iterator).choices[0].delta.reasoning_content, "client-visible summary ")
+        self.assertEqual(next(iterator).choices[0].delta.content, "Choosing ")
+        helper = int(Path(self.pidfile).read_text())
+        stream.close()
+        self.assertIsNone(self.client._idle)
+        self.assertTrue(_wait_dead(helper), f"helper {helper} survived an interrupted stream")
+
+    def test_hung_reused_round_uses_a_fresh_per_round_timeout(self):
+        kwargs = {"model": "gemini-4-neon", "tools": self._tools(), "agy_session_scope": "scope"}
+        user = {"role": "user", "content": "CALL_TOOL"}
+        first = self.client.chat.completions.create(messages=[user], timeout=60, **kwargs)
+        assistant = self._assistant_row(first)
+        call_id = first.choices[0].message.tool_calls[0].id
+        tool = {"role": "tool", "tool_call_id": call_id, "content": "HANG_ROUND"}
+        helper = int(Path(self.pidfile).read_text())
+        started = time.monotonic()
+        with self.assertRaises(TimeoutError):
+            self.client.chat.completions.create(messages=[user, assistant, tool], timeout=0.5, **kwargs)
+        self.assertLess(time.monotonic() - started, 5)
+        self.assertIsNone(self.client._idle)
+        self.assertTrue(_wait_dead(helper), f"helper {helper} survived the round timeout")
+
+    def test_multipart_first_round_continues_in_the_same_session(self):
+        log = Path(self.tmp) / "prompts.jsonl"
+        os.environ.update(FAKE_AGY_MAX_BYTES="4000", FAKE_AGY_PROMPT_LOG=str(log),
+                          HERMES_AGY_ACP_MAX_PROMPT_BYTES="3000")
+        body = "start\n" + ("filler line\n" * 300) + "\nCALL_TOOL"
+        kwargs = {"model": "gemini-4-neon", "tools": self._tools(), "timeout": 60,
+                  "agy_session_scope": "scope"}
+        user = {"role": "user", "content": body}
+        first = self.client.chat.completions.create(messages=[user], **kwargs)
+        self.assertTrue(first.choices[0].message.tool_calls)
+        first_lines = log.read_text(encoding="utf-8").splitlines()
+        self.assertGreater(len(first_lines), 1)
+        assistant = self._assistant_row(first)
+        call_id = first.choices[0].message.tool_calls[0].id
+        tool = {"role": "tool", "tool_call_id": call_id, "content": "tail-result"}
+        second = self.client.chat.completions.create(messages=[user, assistant, tool], **kwargs)
+        self.assertTrue(second.choices[0].message.content.startswith("STATE "))
+        lines = log.read_text(encoding="utf-8").splitlines()
+        continued = [json.loads(line) for line in lines[len(first_lines):]]
+        self.assertEqual(len(continued), 1)
+        self.assertIn("tail-result", continued[0])
+        self.assertNotIn("filler line", continued[0])
+        self.assertNotIn("Available tools (OpenAI function schema)", continued[0])
+
+    def test_unapplied_model_setup_does_not_park_a_channel(self):
+        completion = self.client.chat.completions.create(
+            model="no-such-model", messages=[{"role": "user", "content": "CALL_TOOL"}],
+            tools=self._tools(), timeout=60, agy_session_scope="scope")
+        self.assertTrue(completion.choices[0].message.tool_calls)
+        self.assertIsNone(self.client._idle)
+
+    def test_model_selection_refreshes_effort_vocabulary_before_setting_it(self):
+        os.environ["FAKE_AGY_NO_HIGH_AFTER_MODEL"] = "1"
+        completion = self.client.chat.completions.create(
+            model="gemini-4-carbon", reasoning_effort="high",
+            messages=[{"role": "user", "content": "hi"}], timeout=60)
+        state = self._state(completion)
+        self.assertEqual((state["model"], state["thought_level"]), ("gemini-4-carbon", "medium"))
+        self.assertEqual(state["failed_thought_level"], 0)
+
+    @staticmethod
     def _capture(fn):
         try:
             fn()
@@ -737,6 +1049,23 @@ class AccountUsageAndStreamingDecision(unittest.TestCase):
                 mock.patch.object(m.subprocess, "run") as not_launched:
             self.assertIsNone(m.fetch_agy_usage("agy-cli"))
         not_launched.assert_not_called()
+
+    def test_profile_hook_hashes_the_scoped_conversation_without_leaking_ids(self):
+        module = profile_module()
+        home = self.enterContext(tempfile.TemporaryDirectory())
+        session_id = "physical-conversation-id"
+        with mock.patch("hermes_constants.get_hermes_home", return_value=home):
+            extra, top_level = module.agy_cli.build_api_kwargs_extras(
+                reasoning_config={"effort": "high"}, session_id=session_id)
+        self.assertEqual(extra, {})
+        self.assertEqual(top_level["reasoning_effort"], "high")
+        self.assertEqual(top_level["agy_session_scope"],
+                         hashlib.sha256(f"{home}\0{session_id}".encode()).hexdigest())
+        self.assertNotIn(session_id, json.dumps(top_level))
+        self.assertNotIn(home, json.dumps(top_level))
+        with mock.patch("hermes_constants.get_hermes_home", return_value=home):
+            _, other = module.agy_cli.build_api_kwargs_extras(session_id="other-conversation")
+        self.assertNotEqual(other["agy_session_scope"], top_level["agy_session_scope"])
 
     def test_real_agent_perform_api_call_streams_before_completion_with_fake_acp(self):
         module = profile_module()

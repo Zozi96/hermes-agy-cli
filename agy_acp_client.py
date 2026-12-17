@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
+import hashlib
 import json
 import logging
 import math
@@ -61,6 +62,8 @@ _FINISH_REASONS = {"end_turn": "stop", "max_tokens": "length", "max_turn_request
 DEFAULT_MAX_PROMPT_BYTES = 160_000
 _MIN_PROMPT_BYTES = 2_048
 _PART_HEADER_RESERVE = 400
+_IDLE_SECONDS = 90.0
+_REUSE_OFF = {"0", "false", "no", "off"}
 _SECRET_NAME = re.compile(r"(?i)(api[_-]?key|token|secret|password|passwd|credential|private[_-]?key)")
 _ANSI_ESCAPE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 _TOOL_MARK = re.compile(r"[<{]")
@@ -86,6 +89,18 @@ _NONCE_KEY = "_agy_nonce"
 
 
 @dataclass
+class _Continuation:
+    stack: contextlib.ExitStack
+    session: dict[str, Any]
+    request: Any
+    proc: subprocess.Popen[str]
+    count: int = 0
+    digest: bytes = b""
+    call_ids: tuple[str, ...] = ()
+    timer: threading.Timer | None = None
+
+
+@dataclass
 class _Turn:
     effort: str | None = None
     result: dict[str, Any] = field(default_factory=dict)
@@ -95,9 +110,20 @@ class _Turn:
     proc: subprocess.Popen[str] | None = None
     stopped: bool = False
     nonce: str = ""
+    scope: str = ""
+    channel: _Continuation | None = None
+    reusable: bool = False
+    timed_out: bool = False
+    ack_ok: bool = True
+    setup_ok: bool = True
+    streamed_content: list[str] = field(default_factory=list)
 
 
 _TURN: contextvars.ContextVar[_Turn | None] = contextvars.ContextVar("agy_cli_turn", default=None)
+
+
+def reuse_enabled() -> bool:
+    return os.getenv("HERMES_AGY_ACP_REUSE", "").strip().lower() not in _REUSE_OFF
 
 
 # ── pure helpers ──────────────────────────────────────────────────────────
@@ -344,6 +370,39 @@ def _call_fields(call: Any) -> tuple[str, str]:
             str(getattr(fn, "name", "") or ""))
 
 
+def _call_arguments(call: Any) -> Any:
+    fn = call.get("function") if isinstance(call, dict) else getattr(call, "function", None)
+    return fn.get("arguments") if isinstance(fn, dict) else getattr(fn, "arguments", None)
+
+
+def _canonical_call(call: Any) -> dict[str, Any]:
+    call_id, name = _call_fields(call)
+    arguments = _call_arguments(call)
+    if isinstance(arguments, str):
+        arguments = json.loads(arguments)
+    elif isinstance(arguments, dict):
+        arguments = dict(arguments)
+    else:
+        raise TypeError("tool call arguments are not JSON text or an object")
+    if isinstance(arguments, dict):
+        arguments.pop(_NONCE_KEY, None)
+    return {"id": call_id, "name": name, "arguments": arguments}
+
+
+def _canonical_message(message: dict[str, Any]) -> dict[str, Any]:
+    content = message.get("content")
+    role = str(message.get("role") or "")
+    canonical = {
+        "role": role,
+        "content": "" if content is None else content,
+        "tool_call_id": str(message.get("tool_call_id") or ""),
+        "name": str(message.get("name") or ""),
+    }
+    if role == "assistant":
+        canonical["tool_calls"] = [_canonical_call(call) for call in (message.get("tool_calls") or [])]
+    return canonical
+
+
 def _project_tool_results(messages: Any) -> list[dict[str, Any]]:
     """Copy the transcript and label each prior tool result with the assistant call it answered.
 
@@ -443,10 +502,11 @@ def _strip_unfinished_tool_markup(text: str) -> str:
 class _LiveParts(list):
     """Emit ordinary chunks immediately; hold only confirmed tool protocol for the parent parser."""
 
-    def __init__(self, emit: Any, field: str):
+    def __init__(self, emit: Any, field: str, content_record: list[str] | None = None):
         super().__init__()
         self.emit = emit
         self.field = field
+        self.content_record = content_record
         self.pending = ""
         self.diverted = False
 
@@ -458,7 +518,12 @@ class _LiveParts(list):
         if not self.diverted and _SELF_TALK.search(text):
             self.diverted = True
             logger.info("agy-cli: reply text talked about its own output rules; routed to reasoning: %r", text[:120])
-        self.emit(("reasoning_content" if self.diverted else "content", text))
+        if self.diverted:
+            self.emit(("reasoning_content", text))
+        else:
+            if self.content_record is not None:
+                self.content_record.append(text)
+            self.emit(("content", text))
 
     def append(self, text: str) -> None:
         text = str(text or "")
@@ -667,6 +732,10 @@ class AgyACPClient(ACPClient):
 
     _cancelled = False
 
+    def __init__(self, *args: Any, **kwargs: Any):
+        super().__init__(*args, **kwargs)
+        self._idle: _Continuation | None = None
+
     def _spawn(self) -> subprocess.Popen[str]:
         turn = _TURN.get()
         if self._cancelled or (turn is not None and turn.stopped):
@@ -705,6 +774,116 @@ class AgyACPClient(ACPClient):
     def _terminate_process(self, proc: subprocess.Popen[str]) -> None:  # type: ignore[override]
         kill_process_tree(proc)
 
+    def _continuation_digest(self, messages: Any, *, scope: str, model: Any, effort: str | None,
+                             tools: Any, tool_choice: Any) -> bytes:
+        """Canonical digest of the reuse boundary; empty means unrepresentable, hence one-shot."""
+        try:
+            canonical_messages = []
+            for message in messages or []:
+                if not isinstance(message, dict):
+                    raise TypeError("transcript message is not an object")
+                canonical_messages.append(_canonical_message(message))
+            payload = {
+                "scope": scope, "cwd": self._acp_cwd, "model": str(model or ""), "effort": effort or "",
+                "tools": tools or [], "tool_choice": tool_choice, "messages": canonical_messages,
+            }
+            text = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+            return hashlib.sha256(text.encode("utf-8")).digest()
+        except (TypeError, ValueError, RecursionError, UnicodeError):
+            return b""
+
+    @staticmethod
+    def _close_channel(channel: _Continuation | None) -> None:
+        if channel is not None:
+            with contextlib.suppress(Exception):
+                channel.stack.close()
+
+    def _close_turn_channel(self, turn: _Turn) -> None:
+        with self._active_process_lock:
+            channel, turn.channel = turn.channel, None
+        self._close_channel(channel)
+
+    def _turn_stopped(self, turn: _Turn) -> bool:
+        with self._active_process_lock:
+            return turn.stopped or self._cancelled
+
+    def _detach_idle(self) -> _Continuation | None:
+        with self._active_process_lock:
+            channel, self._idle = self._idle, None
+            timer = channel.timer if channel is not None else None
+            if channel is not None:
+                channel.timer = None
+            if timer is not None:
+                timer.cancel()
+        if timer is not None:
+            with contextlib.suppress(RuntimeError):
+                timer.join()
+        return channel
+
+    def _continuation_tail(self, saved: _Continuation, messages: list[dict[str, Any]], turn: _Turn,
+                           kwargs: dict[str, Any]) -> list[dict[str, Any]] | None:
+        if not turn.scope or not reuse_enabled() or not saved.digest or saved.proc.poll() is not None:
+            return None
+        if saved.count <= 0 or saved.count >= len(messages):
+            return None
+        tail = messages[saved.count:]
+        ids = [str(message.get("tool_call_id") or "") for message in tail]
+        if (not tail or any(str(message.get("role") or "") != "tool" or not call_id
+                            for message, call_id in zip(tail, ids))
+                or len(set(ids)) != len(ids) or sorted(ids) != sorted(saved.call_ids)):
+            return None
+        digest = self._continuation_digest(messages[:saved.count], scope=turn.scope, model=kwargs.get("model"),
+                                           effort=turn.effort, tools=kwargs.get("tools"),
+                                           tool_choice=kwargs.get("tool_choice"))
+        return tail if digest and digest == saved.digest else None
+
+    def _round_timer(self, turn: _Turn, timeout_seconds: float) -> threading.Timer:
+        def expire() -> None:
+            turn.timed_out = True
+            with self._active_process_lock:
+                turn.stopped = True
+                proc = turn.proc if turn.proc in self._active_processes else None
+            if proc is not None:
+                self._terminate_process(proc)
+
+        seconds = float(timeout_seconds)
+        seconds = seconds if math.isfinite(seconds) else 86_400.0
+        timer = threading.Timer(max(seconds, 0.001), expire)
+        timer.daemon = True
+        timer.start()
+        return timer
+
+    def _park_channel(self, turn: _Turn) -> bool:
+        channel = turn.channel
+        if channel is None:
+            return False
+        parked = False
+        with self._active_process_lock:
+            can_park = (not turn.stopped and not self._cancelled and channel.proc.poll() is None
+                        and channel.proc in self._active_processes)
+            if can_park and self._idle is None:
+                timer: threading.Timer
+
+                def expire_idle() -> None:
+                    with self._active_process_lock:
+                        if self._idle is not channel or channel.timer is not timer:
+                            return
+                        self._idle = None
+                        channel.timer = None
+                    self._close_channel(channel)
+
+                timer = threading.Timer(_IDLE_SECONDS, expire_idle)
+                timer.daemon = True
+                channel.timer = timer
+                self._idle = channel
+                turn.channel = None
+                parked = True
+                timer.start()
+        if not parked:
+            turn.channel = None
+            self._close_channel(channel)
+        return parked
+
     def cancel(self) -> None:
         """Latch cancelled and kill the turn's processes.
 
@@ -717,11 +896,24 @@ class AgyACPClient(ACPClient):
         with self._active_process_lock:
             self._cancelled = True
             procs = tuple(self._active_processes)
+            idle, self._idle = self._idle, None
+            timer = idle.timer if idle is not None else None
+            if idle is not None:
+                idle.timer = None
+            if timer is not None:
+                timer.cancel()
+        self._close_channel(idle)
+        idle_proc = idle.proc if idle is not None else None
         for proc in procs:
-            self._terminate_process(proc)
+            if proc is not idle_proc:
+                self._terminate_process(proc)
 
     def close(self) -> None:
+        # Reap tracked children before detaching the idle slot: a concurrent parking turn
+        # either parks first (and is detached here) or loses the tracked-process check.
         super().close()
+        idle = self._detach_idle()
+        self._close_channel(idle)
         with self._active_process_lock:
             self._cancelled = False
 
@@ -733,67 +925,122 @@ class AgyACPClient(ACPClient):
                     for o in (option.get("options") or []) if isinstance(o, dict) and o.get("value")]
 
     def _run_prompt(self, prompt_text: str, *, timeout_seconds: float, model: str | None = None) -> tuple[str, str]:
-        # Only the tagged ACP parser supports nested objects; bare JSON needs string arguments.
-        header, separator, transcript = prompt_text.partition("\n\nConversation transcript:")
-        header = header.replace(
-            "arguments must be a JSON string.\n[",
-            "Inside <tool_call> tags, arguments must be a JSON object. "
-            "Without those tags, keep arguments as a JSON string.\n[", 1)
         turn = _TURN.get() or _Turn()
-        if not turn.tools:
-            header = header.replace("Use ACP capabilities to complete tasks.", "Do not use native Antigravity tools.", 1)
-        header = _with_tool_guidance(header, turn.tools, turn.nonce)
-        prompt_text = header + separator + transcript
+        reusing = bool(turn.channel and turn.channel.count)
+        if reusing:
+            header = ("Continue the same Hermes request using only these new tool results. The following tool "
+                      "instructions and nonce replace the previous ones. Inside <tool_call> tags, arguments must be a JSON object.")
+            header = _with_tool_guidance(header, turn.tools, turn.nonce)
+            _, _, transcript = prompt_text.partition("\n\nConversation transcript:\n\n")
+            transcript = transcript.removesuffix("\n\nContinue the conversation from the latest user request.")
+            prompt_text = header + "\n\nConversation transcript:\n\n" + transcript
+        else:
+            # Only the tagged ACP parser supports nested objects; bare JSON needs string arguments.
+            header, separator, transcript = prompt_text.partition("\n\nConversation transcript:")
+            header = header.replace(
+                "arguments must be a JSON string.\n[",
+                "Inside <tool_call> tags, arguments must be a JSON object. "
+                "Without those tags, keep arguments as a JSON string.\n[", 1)
+            if not turn.tools:
+                header = header.replace("Use ACP capabilities to complete tasks.", "Do not use native Antigravity tools.", 1)
+            header = _with_tool_guidance(header, turn.tools, turn.nonce)
+            prompt_text = header + separator + transcript
         session_started = time.perf_counter()
-        with self._session(timeout_seconds, allow_file_requests=False) as (session, request):
+        eligible = bool(turn.scope and reuse_enabled())
+        continuing = reusing or eligible
+        timer = self._round_timer(turn, timeout_seconds) if continuing else None
+        timeout_text = f"Timed out waiting for {self.label} response within {timeout_seconds:.3f} seconds."
+        one_shot_stack: contextlib.ExitStack | None = None
+        success = False
+        try:
+            if reusing:
+                channel = turn.channel
+                if channel is None:  # pragma: no cover - reusing implies it, kept as a fail-closed guard
+                    raise RuntimeError("Antigravity ACP continuation is unavailable.")
+                session, request = channel.session, channel.request
+            else:
+                stack = contextlib.ExitStack()
+                try:
+                    if eligible:
+                        # The base context manager has one total deadline, which cannot survive
+                        # parking. Eligible sessions enforce the budget with the per-round timer
+                        # above instead; the stack still owns exactly the base session teardown.
+                        session, request = stack.enter_context(self._session(math.inf, allow_file_requests=False))
+                    else:
+                        session, request = stack.enter_context(self._session(timeout_seconds, allow_file_requests=False))
+                except Exception:
+                    stack.close()
+                    raise
+                if eligible:
+                    if turn.proc is None:
+                        stack.close()
+                        raise RuntimeError("Antigravity ACP process was not tracked.")
+                    turn.channel = _Continuation(stack, session, request, turn.proc)
+                else:
+                    one_shot_stack = stack
+
+            if self._turn_stopped(turn):
+                raise RuntimeError("Antigravity ACP request was cancelled.")
             session_id = str(session.get("sessionId") or "").strip()
-            selection, suffix_effort, chosen = model_selection(session, model)
-            if selection is not None:
-                try:
-                    request(*selection)
-                except (RuntimeError, TimeoutError, OSError) as exc:
-                    logger.warning("%s model selection for %r failed; using the session default: %s", self.label, model, exc)
-                    chosen = ""
-            elif model and model != self.placeholder_model and not chosen:
-                logger.warning("%s does not offer model %r; using the session default.", self.label, model)
-            turn.model = chosen
-            effort = suffix_effort or turn.effort
-            levels = _option_values(_config_option(session, "thought_level"))
-            if effort and effort in levels:
-                try:
-                    request("session/set_config_option",
-                            {"sessionId": session_id, "configId": "thought_level", "value": effort})
-                except (RuntimeError, TimeoutError, OSError) as exc:
-                    logger.warning("%s thought_level %r failed; using the session default: %s", self.label, effort, exc)
-            elif effort:
-                logger.warning("%s does not offer thought_level %r; using the session default.", self.label, effort)
-            # Pin the session mode to "default" (ask-before-edits) whenever agy offers it:
-            # the mode is the only mechanical brake on agy's native tools — in "accept-edits"
-            # they edit without asking anyone — and the session would otherwise inherit
-            # whatever mode the user's own agy settings default to. There is no tools-off
-            # mode in agy's ACP surface (verified live against 1.5.25: default/accept-edits/plan),
-            # so this pin plus refusing ACP fs/permission requests is the strongest setting
-            # available; the prompt line above remains a second, weaker layer.
-            mode_option = _config_option(session, "mode")
-            if mode_option is not None and "default" in _option_values(mode_option) \
-                    and mode_option.get("currentValue") != "default":
-                try:
-                    request("session/set_config_option",
-                            {"sessionId": session_id, "configId": "mode", "value": "default"})
-                except (RuntimeError, TimeoutError, OSError) as exc:
-                    logger.warning("%s mode pin to 'default' failed; session mode stays %r: %s",
-                                   self.label, mode_option.get("currentValue"), exc)
+            if not reusing:
+                selection, suffix_effort, chosen = model_selection(session, model)
+                if selection is not None:
+                    try:
+                        selected = request(*selection)
+                        if isinstance(selected, dict) and isinstance(selected.get("configOptions"), list):
+                            session = {**session, "configOptions": selected["configOptions"]}
+                    except (RuntimeError, TimeoutError, OSError) as exc:
+                        logger.warning("%s model selection for %r failed; using the session default: %s", self.label, model, exc)
+                        chosen = ""
+                        turn.setup_ok = False
+                elif model and model != self.placeholder_model and not chosen:
+                    logger.warning("%s does not offer model %r; using the session default.", self.label, model)
+                    turn.setup_ok = False
+                turn.model = chosen
+                effort = suffix_effort or turn.effort
+                levels = _option_values(_config_option(session, "thought_level"))
+                if effort and effort in levels:
+                    try:
+                        request("session/set_config_option",
+                                {"sessionId": session_id, "configId": "thought_level", "value": effort})
+                    except (RuntimeError, TimeoutError, OSError) as exc:
+                        logger.warning("%s thought_level %r failed; using the session default: %s", self.label, effort, exc)
+                        turn.setup_ok = False
+                elif effort:
+                    logger.warning("%s does not offer thought_level %r; using the session default.", self.label, effort)
+                    turn.setup_ok = False
+                # Pin the session mode to "default" (ask-before-edits) whenever agy offers it:
+                # the mode is the only mechanical brake on agy's native tools — in "accept-edits"
+                # they edit without asking anyone — and the session would otherwise inherit
+                # whatever mode the user's own agy settings default to. There is no tools-off
+                # mode in agy's ACP surface (verified live against 1.5.25: default/accept-edits/plan),
+                # so this pin plus refusing ACP fs/permission requests is the strongest setting
+                # available; the prompt line above remains a second, weaker layer.
+                mode_option = _config_option(session, "mode")
+                if mode_option is not None and "default" in _option_values(mode_option) \
+                        and mode_option.get("currentValue") != "default":
+                    try:
+                        request("session/set_config_option",
+                                {"sessionId": session_id, "configId": "mode", "value": "default"})
+                    except (RuntimeError, TimeoutError, OSError) as exc:
+                        logger.warning("%s mode pin to 'default' failed; session mode stays %r: %s",
+                                       self.label, mode_option.get("currentValue"), exc)
+                        turn.setup_ok = False
             if timing_enabled():
                 logger.info("%s timing session+selection=%.3fs", self.label, time.perf_counter() - session_started)
             limit = max_prompt_bytes()
-            parts = split_prompt(prompt_text, limit - _PART_HEADER_RESERVE) if _utf8_len(prompt_text) > limit else [prompt_text]
+            prompt_bytes = _utf8_len(prompt_text)
+            parts = split_prompt(prompt_text, limit - _PART_HEADER_RESERVE) if prompt_bytes > limit else [prompt_text]
             if len(parts) > 1:
                 logger.info("%s prompt is %d bytes, over the %d-byte single-message limit; sending it in %d parts",
-                            self.label, _utf8_len(prompt_text), limit, len(parts))
+                            self.label, prompt_bytes, limit, len(parts))
+            if timing_enabled():
+                logger.info("%s timing reuse=%s prompt_bytes=%d parts=%d",
+                            self.label, str(reusing).lower(), prompt_bytes, len(parts))
             usages: list[Any] = []
             ack_started = time.perf_counter()
             for index, part in enumerate(parts[:-1], 1):
-                if self._cancelled:
+                if self._turn_stopped(turn):
                     raise RuntimeError("Antigravity ACP request was cancelled.")
                 ack_text: list[str] = []
                 ack = request("session/prompt", {"sessionId": session_id, "prompt": [
@@ -804,14 +1051,17 @@ class AgyACPClient(ACPClient):
                 # a truncated or refused part used to pass silently and the final answer
                 # then quietly lacked the middle of the request.
                 if f"ACK {index}" not in "".join(ack_text):
+                    turn.ack_ok = False
                     logger.warning("%s part %d of %d was not ACKed (reply: %.120s); "
                                    "the answer may be based on an incomplete request.",
                                    self.label, index, len(parts), "".join(ack_text))
             if timing_enabled() and usages:
                 logger.info("%s timing ack_parts=%d %.3fs", self.label, len(usages), time.perf_counter() - ack_started)
             final = parts[-1] if len(parts) == 1 else _part_header(len(parts), len(parts)) + parts[-1]
+            if self._turn_stopped(turn):
+                raise RuntimeError("Antigravity ACP request was cancelled.")
             streaming = turn.events is not None
-            text_parts: list[str] = _LiveParts(turn.events.put, "content") if streaming else []
+            text_parts: list[str] = _LiveParts(turn.events.put, "content", turn.streamed_content) if streaming else []
             reasoning_parts: list[str] = _LiveParts(turn.events.put, "reasoning_content") if streaming else []
             prompt_started = time.perf_counter()
             result = request("session/prompt", {"sessionId": session_id, "prompt": [{"type": "text", "text": final}]},
@@ -824,15 +1074,33 @@ class AgyACPClient(ACPClient):
             turn.result = dict(result) if isinstance(result, dict) else {}
             if usages:
                 turn.result["usage"] = _merge_part_usage([*usages, turn.result.get("usage")])
+            if turn.timed_out and not self._cancelled:
+                raise TimeoutError(timeout_text)
+            success = True
             return "".join(text_parts), _strip_unfinished_tool_markup("".join(reasoning_parts))
+        except Exception as exc:
+            if turn.timed_out and not self._cancelled:
+                raise TimeoutError(timeout_text) from exc
+            raise
+        finally:
+            if timer is not None:
+                timer.cancel()
+                with contextlib.suppress(RuntimeError):
+                    timer.join()
+            if one_shot_stack is not None:
+                one_shot_stack.close()
+            elif not success:
+                self._close_turn_channel(turn)
 
     def _create_chat_completion(self, *, stream: bool = False, **kwargs: Any) -> Any:
         kwargs["messages"] = _project_tool_results(kwargs.get("messages"))
         if tools := kwargs.get("tools"):
             kwargs["tools"] = [_with_execute_code_hint(tool) for tool in tools]
         offered = _tool_names(kwargs.get("tools"), kwargs.get("tool_choice"))
+        scope = kwargs.pop("agy_session_scope", "")
         turn = _Turn(effort=normalize_effort(kwargs.pop("reasoning_effort", None)),
-                     tools=offered, nonce=secrets.token_hex(4) if offered else "")
+                     tools=offered, nonce=secrets.token_hex(4) if offered else "",
+                     scope=scope if isinstance(scope, str) and scope.strip() else "")
         return self._stream(turn, kwargs) if stream else self._complete(turn, kwargs)
 
     @staticmethod
@@ -857,10 +1125,34 @@ class AgyACPClient(ACPClient):
         return True
 
     def _complete(self, turn: _Turn, kwargs: dict[str, Any]) -> Any:
+        full_messages = list(kwargs.get("messages") or [])
+        digest_model = kwargs.get("model")
+        digest_tools = kwargs.get("tools")
+        digest_choice = kwargs.get("tool_choice")
+        saved = self._detach_idle()
+        if saved is not None:
+            tail = self._continuation_tail(saved, full_messages, turn, kwargs)
+            if tail is None:
+                self._close_channel(saved)
+            else:
+                with self._active_process_lock:
+                    stopped = turn.stopped or self._cancelled
+                    if not stopped:
+                        turn.channel = saved
+                        turn.proc = saved.proc
+                if stopped:
+                    self._close_channel(saved)
+                    raise RuntimeError("Antigravity ACP request was cancelled.")
+                kwargs = dict(kwargs)
+                kwargs["messages"] = tail
         token = _TURN.set(turn)
         turn_started = time.perf_counter()
         try:
-            completion = super()._create_chat_completion(stream=False, **kwargs)
+            try:
+                completion = super()._create_chat_completion(stream=False, **kwargs)
+            except BaseException:
+                self._close_turn_channel(turn)
+                raise
         finally:
             _TURN.reset(token)
             if timing_enabled():
@@ -880,6 +1172,25 @@ class AgyACPClient(ACPClient):
             message.content = None
         choice.finish_reason = ("tool_calls" if message.tool_calls else
                                 _FINISH_REASONS.get(str(turn.result.get("stopReason") or ""), "stop"))
+
+        turn.reusable = False
+        channel = turn.channel
+        ids = [_call_fields(call)[0] for call in valid]
+        if (channel is not None and turn.ack_ok and turn.setup_ok and not turn.timed_out
+                and valid and len(valid) == len(calls) and all(ids) and len(set(ids)) == len(ids)):
+            visible_content = ("".join(turn.streamed_content) + (message.content or "")).strip()
+            expected = [*full_messages, {"role": "assistant", "content": visible_content, "tool_calls": valid}]
+            digest = self._continuation_digest(expected, scope=turn.scope, model=digest_model,
+                                               effort=turn.effort, tools=digest_tools, tool_choice=digest_choice)
+            channel.count = len(expected)
+            channel.digest = digest
+            channel.call_ids = tuple(ids)
+            turn.reusable = bool(digest)
+        if turn.events is None:
+            if turn.reusable:
+                self._park_channel(turn)
+            else:
+                self._close_turn_channel(turn)
         return completion
 
     def _stream(self, turn: _Turn, kwargs: dict[str, Any]) -> Any:
@@ -894,6 +1205,7 @@ class AgyACPClient(ACPClient):
 
         worker = threading.Thread(target=contextvars.copy_context().run, args=(run,), daemon=True)
         worker.start()
+        finished = False
         try:
             while True:
                 event = events.get()
@@ -917,18 +1229,31 @@ class AgyACPClient(ACPClient):
                         logger.warning("%s could not import completion_to_stream_chunks; "
                                        "ending the stream with a local final chunk.", self.label)
                         yield from self._fallback_stream_chunks(completion)
+                        finished = True
                         return
                     yield from completion_to_stream_chunks(completion)
+                    finished = True
                     return
                 field, text = event
                 yield self._stream_chunk(kwargs, field, text)
         finally:
+            parked = bool(finished and turn.reusable and self._park_channel(turn))
             with self._active_process_lock:
                 turn.stopped = True
                 proc = turn.proc if turn.proc in self._active_processes else None
-            if proc is not None:
-                self._terminate_process(proc)
+            if not parked:
+                self._close_turn_channel(turn)
+                if proc is not None:
+                    self._terminate_process(proc)
             worker.join(timeout=3)
+            if not parked:
+                # The worker can still be inside checkout when the first cleanup runs;
+                # after the join, atomically claim any late-bound channel once more.
+                self._close_turn_channel(turn)
+                with self._active_process_lock:
+                    proc = turn.proc if turn.proc in self._active_processes else None
+                if proc is not None:
+                    self._terminate_process(proc)
 
     def _fallback_stream_chunks(self, completion: Any) -> Any:
         """One closing chunk carrying the tool calls and finish reason, used only when

@@ -17,7 +17,8 @@ import sys
 import time
 
 state = {"model": "gemini-4-neon", "thought_level": "high", "prompts": 0,
-         "mode": os.environ.get("FAKE_AGY_MODE", "default")}
+         "mode": os.environ.get("FAKE_AGY_MODE", "default"),
+         "levels": ["low", "medium", "high", "xhigh"], "failed_thought_level": 0}
 
 
 def send(message):
@@ -59,7 +60,7 @@ def options():
         {"id": "model", "category": "model", "type": "select", "currentValue": state["model"],
          "options": [{"value": v, "name": v} for v in ("gemini-4-neon", "gemini-4-carbon", "claude-opus-5-5")]},
         {"id": "thought_level", "category": "thought_level", "type": "select", "currentValue": state["thought_level"],
-         "options": [{"value": v, "name": v} for v in ("low", "medium", "high", "xhigh")]},
+         "options": [{"value": v, "name": v} for v in state["levels"]]},
         {"id": "mode", "category": "mode", "type": "select", "currentValue": state["mode"],
          "options": [{"value": v, "name": v} for v in ("default", "accept-edits", "plan")]},
     ]
@@ -102,13 +103,22 @@ for line in sys.stdin:
         state["prompts"] = 0
         send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "s1", "configOptions": options()}})
     elif method == "session/set_config_option":
-        state[params["configId"]] = params["value"]
+        config_id, value = params["configId"], params["value"]
+        if config_id == "thought_level" and value not in state["levels"]:
+            state["failed_thought_level"] += 1
+            error(mid, f"unknown thought_level {value}")
+            continue
+        state[config_id] = value
+        if config_id == "model" and os.environ.get("FAKE_AGY_NO_HIGH_AFTER_MODEL") == "1":
+            state["levels"] = ["low", "medium", "xhigh"]
+            if state["thought_level"] == "high":
+                state["thought_level"] = "medium"
         send({"jsonrpc": "2.0", "id": mid, "result": {"configOptions": options()}})
     elif method == "session/prompt":
         state["prompts"] += 1
-        if os.environ.get("FAKE_AGY_HANG") == "1":
-            time.sleep(600)
         text = params["prompt"][0]["text"]
+        if os.environ.get("FAKE_AGY_HANG") == "1" or "HANG_ROUND" in text:
+            time.sleep(600)
         cap = int(os.environ.get("FAKE_AGY_MAX_BYTES") or 0)
         if cap and len(text.encode("utf-8")) > cap:
             raw = text.encode("utf-8")
@@ -117,7 +127,8 @@ for line in sys.stdin:
             with open(os.environ["FAKE_AGY_PROMPT_LOG"], "a", encoding="utf-8") as fh:
                 fh.write(json.dumps(text) + "\n")
         nonce_match = re.search(r'"_agy_nonce":\s*"([0-9a-f]+)"', text)
-        current_nonce = nonce_match.group(1) if nonce_match else ""
+        if nonce_match:
+            current_nonce = nonce_match.group(1)
         seen = dict(state, leaked_secret=bool(os.environ.get("OPENAI_API_KEY")),
                     auto_update_off=os.environ.get("AGY_CLI_DISABLE_AUTO_UPDATE") == "true",
                     argv=sys.argv[1:])
