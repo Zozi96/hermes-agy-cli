@@ -104,8 +104,20 @@ for line in sys.stdin:
     if method == "initialize":
         send({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1, "agentCapabilities": {}}})
     elif method == "session/new":
+        fail_flag = os.environ.get("FAKE_AGY_FAIL_ON_FLAG", "").strip()
+        if fail_flag and any(arg == fail_flag or arg.startswith(fail_flag + "=") for arg in sys.argv[1:]):
+            error(mid, f"unsupported startup flag {fail_flag}")
+            continue
         state["prompts"] = 0
-        send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "s1", "configOptions": options()}})
+        state["session_cwd"] = params.get("cwd", "")
+        sid = os.environ.get("FAKE_AGY_SESSION_ID", "s1")
+        send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": sid, "configOptions": options()}})
+    elif method == "session/close":
+        close_log = os.environ.get("FAKE_AGY_CLOSE_LOG", "").strip()
+        if close_log:
+            with open(close_log, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps(params.get("sessionId", "")) + "\n")
+        send({"jsonrpc": "2.0", "id": mid, "result": {}})
     elif method == "session/set_config_option":
         config_id, value = params["configId"], params["value"]
         if config_id == "thought_level" and value not in state["levels"]:
@@ -122,7 +134,10 @@ for line in sys.stdin:
         send({"jsonrpc": "2.0", "id": mid, "result": {"configOptions": options()}})
     elif method == "session/prompt":
         state["prompts"] += 1
-        text = params["prompt"][0]["text"]
+        prompt_items = params.get("prompt") or []
+        text = prompt_items[0]["text"] if prompt_items else ""
+        images = [{"mimeType": item.get("mimeType"), "bytes": len(item.get("data") or "")}
+                  for item in prompt_items[1:] if isinstance(item, dict) and item.get("type") == "image"]
         if os.environ.get("FAKE_AGY_HANG") == "1" or "HANG_ROUND" in text:
             time.sleep(600)
         cap = int(os.environ.get("FAKE_AGY_MAX_BYTES") or 0)
@@ -137,7 +152,7 @@ for line in sys.stdin:
             current_nonce = nonce_match.group(1)
         seen = dict(state, leaked_secret=bool(os.environ.get("OPENAI_API_KEY")),
                     auto_update_off=os.environ.get("AGY_CLI_DISABLE_AUTO_UPDATE") == "true",
-                    argv=sys.argv[1:])
+                    argv=sys.argv[1:], cwd=os.getcwd(), images=images)
         reply = f"STATE {json.dumps(seen)}"
         ack = re.search(r"Reply only: (ACK \d+)\]", text)
         if ack:
@@ -185,6 +200,12 @@ for line in sys.stdin:
         if "LEAK_PROSE" in text:
             update("agent_message_chunk", "Empty! Wait — make sure I don't output extra prose after `")
             update("agent_message_chunk", xml_call(tool_call("skills_list", {})))
+            result(mid)
+            continue
+        if "PROSE_WITH_TOOL_TERMS" in text:
+            update("agent_message_chunk", "Audit summary: ")
+            update("agent_message_chunk", "the client closes without `tool_calls` in the system prompt ")
+            update("agent_message_chunk", "for the ACP agent backend.")
             result(mid)
             continue
         if "CLOSE_BLOCK" in text:

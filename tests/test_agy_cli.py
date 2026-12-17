@@ -47,6 +47,9 @@ def profile_module():
             "agy_cli_plugin_under_test", ROOT / "__init__.py", submodule_search_locations=[str(ROOT)])
         module = importlib.util.module_from_spec(spec)
         sys.modules[spec.name] = module
+        # Keep relative `from .agy_acp_client` pointed at the same module object `m`.
+        sys.modules[f"{spec.name}.agy_acp_client"] = m
+        setattr(module, "agy_acp_client", m)
         spec.loader.exec_module(module)
         _PROFILE_MODULE = module
     return _PROFILE_MODULE
@@ -217,7 +220,9 @@ class AgainstFakeAgent(unittest.TestCase):
                                                  "FAKE_AGY_MAX_BYTES", "FAKE_AGY_PROMPT_LOG", "FAKE_AGY_MODE",
                                                  "HERMES_AGY_ACP_MAX_PROMPT_BYTES", "FAKE_AGY_STREAM_SENTINEL", "FAKE_AGY_TARGET",
                                                  "HERMES_AGY_ACP_REUSE", "FAKE_AGY_NO_HIGH_AFTER_MODEL",
-                                                 "FAKE_AGY_NO_LEVELS_AFTER_MODEL", "HERMES_AGY_ACP_IDLE_SECONDS")}
+                                                 "FAKE_AGY_NO_LEVELS_AFTER_MODEL", "HERMES_AGY_ACP_IDLE_SECONDS",
+                                                 "FAKE_AGY_CLOSE_LOG", "FAKE_AGY_FAIL_ON_FLAG", "FAKE_AGY_SESSION_ID",
+                                                 "HERMES_AGY_ACP_ISOLATE", "HERMES_AGY_ACP_KEEP_HISTORY")}
         os.environ["OPENAI_API_KEY"] = "sk-test-not-real"
         os.environ["FAKE_AGY_CHILD_PIDFILE"] = self.pidfile
         os.environ.pop("FAKE_AGY_HANG", None)
@@ -225,6 +230,11 @@ class AgainstFakeAgent(unittest.TestCase):
         os.environ.pop("HERMES_AGY_ACP_IDLE_SECONDS", None)
         os.environ.pop("FAKE_AGY_NO_HIGH_AFTER_MODEL", None)
         os.environ.pop("FAKE_AGY_NO_LEVELS_AFTER_MODEL", None)
+        os.environ.pop("FAKE_AGY_CLOSE_LOG", None)
+        os.environ.pop("FAKE_AGY_FAIL_ON_FLAG", None)
+        os.environ.pop("FAKE_AGY_SESSION_ID", None)
+        os.environ.pop("HERMES_AGY_ACP_ISOLATE", None)
+        os.environ.pop("HERMES_AGY_ACP_KEEP_HISTORY", None)
         self.client = m.AgyACPClient(command=sys.executable, args=[FAKE], acp_cwd=self.tmp)
 
     def tearDown(self):
@@ -687,19 +697,33 @@ class AgainstFakeAgent(unittest.TestCase):
         third = self.client.chat.completions.create(messages=[user, assistant1, tool1, assistant2, tool2], **kwargs)
         state = self._state(third)
         self.assertEqual((state["model"], state["thought_level"]), ("gemini-4-carbon", "low"))
-        self.assertTrue(_wait_dead(helper), f"helper {helper} survived the final round")
+        # Final text replies also park the session so the next user turn avoids a full resend.
+        self.assertIsNotNone(self.client._idle)
+        self.assertFalse(self.client.is_closed)
+        self.assertEqual(int(Path(self.pidfile).read_text()), helper)
+        assistant3 = {"role": "assistant", "content": third.choices[0].message.content + "\n"}
+        follow_up = {"role": "user", "content": "follow-up user turn"}
+        fourth = self.client.chat.completions.create(
+            messages=[user, assistant1, tool1, assistant2, tool2, assistant3, follow_up], **kwargs)
+        self.assertEqual(int(Path(self.pidfile).read_text()), helper)
+        self.assertTrue(fourth.choices[0].message.content.startswith("STATE "))
+        self.client.close()
+        self.assertTrue(_wait_dead(helper), f"helper {helper} survived client.close()")
         prompts = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
-        self.assertEqual(len(prompts), 3)
+        self.assertEqual(len(prompts), 4)
         nonce = re.compile(r'"_agy_nonce":\s*"([0-9a-f]+)"')
         nonces = [nonce.search(prompt).group(1) for prompt in prompts]
-        self.assertEqual(len(set(nonces)), 3)
+        self.assertEqual(len(set(nonces)), 4)
         first_size = len(prompts[0].encode("utf-8"))
-        self.assertLess(len(prompts[1].encode("utf-8")) * 3, first_size)
-        self.assertLess(len(prompts[2].encode("utf-8")) * 3, first_size)
         for prompt in prompts[1:]:
+            self.assertLess(len(prompt.encode("utf-8")) * 3, first_size)
             self.assertNotIn("ORIGINAL_USER_MARKER", prompt)
             self.assertNotIn("Available tools (OpenAI function schema)", prompt)
+        for prompt in prompts[1:3]:
             self.assertIn("Continue the same Hermes request using only these new tool results", prompt)
+        self.assertIn("Continue the same Hermes conversation with this new user message", prompts[3])
+        self.assertIn("follow-up user turn", prompts[3])
+        self.assertNotIn("second-result", prompts[3])
         self.assertIn(f"Result of Hermes tool skills_list (call id {call1}):", prompts[1])
         self.assertIn("first-result", prompts[1])
         self.assertNotIn("second-result", prompts[1])
@@ -1248,6 +1272,709 @@ class AccountUsageAndStreamingDecision(unittest.TestCase):
         agent.base_url = "acp://agy"
         self.assertFalse(_should_stream(agent))
 
+
+class IsolationHygieneAndIntegration(unittest.TestCase):
+    _RED_PNG_B64 = (
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+    )
+
+    def setUp(self):
+        self.tmp = self.enterContext(tempfile.TemporaryDirectory())
+
+    @staticmethod
+    def _encode_pb_entries(entries: list[tuple[str, bytes]]) -> bytes:
+        def varint(n: int) -> bytes:
+            out = bytearray()
+            while True:
+                b = n & 0x7F
+                n >>= 7
+                if n:
+                    out.append(b | 0x80)
+                else:
+                    out.append(b)
+                    return bytes(out)
+
+        chunks = []
+        for cid, summary in entries:
+            cid_bytes = cid.encode("utf-8")
+            body = b"\x0a" + varint(len(cid_bytes)) + cid_bytes + b"\x12" + varint(len(summary)) + summary
+            chunks.append(b"\x0a" + varint(len(body)) + body)
+        return b"".join(chunks)
+
+    def test_prose_mentioning_tool_calls_or_system_prompt_is_never_diverted(self):
+        client = m.AgyACPClient(command=sys.executable, args=[FAKE], acp_cwd=self.tmp)
+        try:
+            chunks = list(client.chat.completions.create(
+                model="gemini-4-neon", messages=[{"role": "user", "content": "PROSE_WITH_TOOL_TERMS"}],
+                tools=[{"type": "function", "function": {"name": "skills_list", "description": "x"}}],
+                stream=True, timeout=60))
+        finally:
+            client.close()
+        content = "".join((c.choices[0].delta.content or "") for c in chunks if c.choices)
+        reasoning = "".join((c.choices[0].delta.reasoning_content or "") for c in chunks if c.choices)
+        self.assertEqual(
+            content,
+            "Audit summary: the client closes without `tool_calls` in the system prompt for the ACP agent backend.",
+        )
+        self.assertEqual(reasoning, "")
+
+    def test_mid_turn_steering_continues_parked_session(self):
+        log = Path(self.tmp) / "prompts.jsonl"
+        close_log = Path(self.tmp) / "closes.jsonl"
+        client = m.AgyACPClient(command=sys.executable, args=[FAKE], acp_cwd=self.tmp)
+        tools = [{"type": "function", "function": {"name": "skills_list", "description": "x"}}]
+        with mock.patch.dict(os.environ, {"FAKE_AGY_PROMPT_LOG": str(log), "FAKE_AGY_CLOSE_LOG": str(close_log)}):
+            try:
+                user = {"role": "user", "content": "CALL_TOOL steering-root"}
+                kwargs = {"model": "gemini-4-neon", "tools": tools, "timeout": 60, "agy_session_scope": "steer"}
+                first = client.chat.completions.create(messages=[user], **kwargs)
+                call = first.choices[0].message.tool_calls[0]
+                assistant = {"role": "assistant", "content": "", "tool_calls": [
+                    {"id": call.id, "type": "function",
+                     "function": {"name": call.function.name, "arguments": call.function.arguments}}]}
+                tool_msg = {"role": "tool", "tool_call_id": call.id, "content": "tool-done"}
+                steer_msg = {"role": "user", "content": "[OUT-OF-BAND USER MESSAGE]\nchange course\n[/OUT-OF-BAND USER MESSAGE]"}
+                second = client.chat.completions.create(messages=[user, assistant, tool_msg, steer_msg], **kwargs)
+                self.assertTrue(second.choices[0].message.content.startswith("STATE "))
+                self.assertFalse(client.is_closed)
+            finally:
+                client.close()
+        prompts = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(len(prompts), 2)
+        self.assertNotIn("steering-root", prompts[1])
+        self.assertIn("Continue the same Hermes conversation with these new tool results and user message", prompts[1])
+        self.assertIn("change course", prompts[1])
+        closes = [json.loads(line) for line in close_log.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(closes, ["s1"])
+
+    def test_one_shot_turn_keeps_client_open_for_reuse_and_sends_session_close(self):
+        close_log = Path(self.tmp) / "closes.jsonl"
+        client = m.AgyACPClient(command=sys.executable, args=[FAKE], acp_cwd=self.tmp)
+        with mock.patch.dict(os.environ, {"FAKE_AGY_CLOSE_LOG": str(close_log)}):
+            try:
+                completion = client.chat.completions.create(
+                    model="gemini-4-neon", messages=[{"role": "user", "content": "hi"}], timeout=60)
+                self.assertTrue(completion.choices[0].message.content.startswith("STATE "))
+                self.assertFalse(client.is_closed)
+            finally:
+                client.close()
+        self.assertTrue(client.is_closed)
+        self.assertEqual([json.loads(line) for line in close_log.read_text(encoding="utf-8").splitlines()], ["s1"])
+
+    def test_managed_acp_args_isolates_default_acp_and_respects_overrides(self):
+        cache_root = Path(self.tmp) / "cache-root"
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("HERMES_AGY_ACP_ISOLATE", None)
+            args, app_dir, cli_dir, ws_dir, injected = m._managed_acp_args(["acp"], cache_root=cache_root)
+        self.assertTrue(injected)
+        self.assertIn("--gemini-dir", args)
+        self.assertIn("--app-data-dir", args)
+        self.assertIn("--cli_dir_name", args)
+        self.assertIn("--agent", args)
+        self.assertIn("--disable-telemetry", args)
+        self.assertIn("--sandbox", args)
+        self.assertIn("--include-default-customizations=false", args)
+        self.assertTrue((cache_root / "gemini" / "config" / "agents" / "hermes-bridge.md").is_file())
+        self.assertEqual(
+            json.loads((cache_root / "gemini" / "config" / "mcp_config.json").read_text(encoding="utf-8")),
+            {"mcpServers": {}},
+        )
+        assert app_dir is not None and cli_dir is not None and ws_dir is not None
+        for settings_path in (app_dir / "settings.json", cli_dir / "settings.json"):
+            settings = json.loads(settings_path.read_text(encoding="utf-8"))
+            self.assertEqual(settings["toolPermission"], "strict")
+            self.assertFalse(settings["allowNonWorkspaceAccess"])
+            self.assertEqual(settings["permissions"]["allow"], [])
+            self.assertFalse(settings["useG1Credits"])
+        self.assertTrue(ws_dir.is_dir())
+        if os.name != "nt":
+            self.assertEqual((cache_root / "gemini" / "config").stat().st_mode & 0o777, 0o700)
+
+        # User-supplied --gemini-dir is never written to.
+        user_gemini = Path(self.tmp) / "user-gemini"
+        u_args, u_app, u_cli, u_ws, _ = m._managed_acp_args(
+            ["acp", "--gemini-dir", str(user_gemini)], cache_root=cache_root)
+        self.assertIsNone(u_app)
+        self.assertIsNone(u_cli)
+        self.assertIsNone(u_ws)
+        self.assertFalse(user_gemini.exists())
+        self.assertIn("--disable-telemetry", u_args)
+
+        # Non-acp argv (e.g. test script) and HERMES_AGY_ACP_ISOLATE=0 stay untouched.
+        self.assertEqual(m._managed_acp_args([FAKE], cache_root=cache_root), ([FAKE], None, None, None, False))
+        with mock.patch.dict(os.environ, {"HERMES_AGY_ACP_ISOLATE": "0"}):
+            self.assertEqual(m._managed_acp_args(["acp"], cache_root=cache_root), (["acp"], None, None, None, False))
+
+    def test_startup_fallback_retries_only_on_unsupported_flag_and_never_parks(self):
+        def fake_managed(acp_args, *, include_optional=True, cache_root=None):
+            out = list(acp_args)
+            if include_optional:
+                out.extend(["--agent", "hermes-bridge", "--sandbox", "--include-default-customizations=false"])
+            return out, None, None, None, include_optional
+
+        client = m.AgyACPClient(command=sys.executable, args=[FAKE], acp_cwd=self.tmp)
+        with mock.patch.object(m, "_managed_acp_args", side_effect=fake_managed), \
+                mock.patch.dict(os.environ, {"FAKE_AGY_FAIL_ON_FLAG": "--agent"}):
+            try:
+                with self.assertLogs(m.logger.name, level="WARNING") as logs:
+                    completion = client.chat.completions.create(
+                        model="gemini-4-neon", messages=[{"role": "user", "content": "hi"}],
+                        timeout=60, agy_session_scope="degraded-scope")
+                self.assertIsNone(client._idle, "degraded fallback session must never be parked")
+            finally:
+                client.close()
+        state = json.loads(completion.choices[0].message.content[len("STATE "):])
+        self.assertNotIn("--agent", state["argv"])
+        self.assertNotIn("--sandbox", state["argv"])
+        self.assertNotIn("--include-default-customizations=false", state["argv"])
+        self.assertTrue(any("retrying without them" in line for line in logs.output))
+
+        # Timeouts, auth errors, and generic startup crashes must NEVER drop isolation flags.
+        for exc in (
+            TimeoutError("Timed out waiting for Antigravity ACP response to session/new."),
+            RuntimeError("Antigravity ACP session/new failed: Authentication required."),
+            RuntimeError("Antigravity ACP process exited early: exit code 1"),
+        ):
+            with self.subTest(exc=type(exc).__name__):
+                client2 = m.AgyACPClient(command=sys.executable, args=[FAKE], acp_cwd=self.tmp)
+                turn = m._Turn(auto_injected_optional_flags=True)
+                stack = m.contextlib.ExitStack()
+                calls = 0
+
+                def fail_once(budget, *, allow_file_requests=False):
+                    nonlocal calls
+                    calls += 1
+                    raise exc
+
+                try:
+                    with mock.patch.object(client2, "_session", side_effect=fail_once):
+                        with self.assertRaises(type(exc)):
+                            client2._enter_session(stack, 10.0, allow_file_requests=False, turn=turn)
+                    self.assertEqual(calls, 1)
+                    self.assertFalse(turn.disable_optional_flags)
+                finally:
+                    stack.close()
+                    client2.close()
+
+    def test_isolated_spawn_sends_empty_workspace_in_both_popen_and_session_new(self):
+        ws_dir = Path(self.tmp) / "isolated-empty-ws"
+        ws_dir.mkdir()
+        real_cwd = Path(self.tmp) / "real-repo"
+        real_cwd.mkdir()
+        prompt_log = Path(self.tmp) / "iso-prompts.jsonl"
+        with mock.patch.object(m, "_managed_acp_args", return_value=([FAKE], None, None, ws_dir, False)), \
+                mock.patch("agent.acp_client.resolve_agent_cwd", return_value=str(real_cwd)), \
+                mock.patch.dict(os.environ, {"FAKE_AGY_PROMPT_LOG": str(prompt_log)}):
+            client = m.AgyACPClient(command=sys.executable, args=[FAKE])
+            try:
+                completion = client.chat.completions.create(
+                    model="gemini-4-neon", messages=[{"role": "user", "content": "hi"}], timeout=60)
+            finally:
+                client.close()
+        state = json.loads(completion.choices[0].message.content[len("STATE "):])
+        self.assertEqual(Path(state["cwd"]).resolve(), ws_dir.resolve())
+        self.assertEqual(Path(state["session_cwd"]).resolve(), ws_dir.resolve())
+        logged = [json.loads(line) for line in prompt_log.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(len(logged), 1)
+        self.assertIn(f"Hermes working directory: {real_cwd.resolve()}", logged[0])
+
+        # Explicit acp_cwd does not isolate the workspace or add the preamble line.
+        explicit_log = Path(self.tmp) / "explicit-prompts.jsonl"
+        with mock.patch.object(m, "_managed_acp_args", return_value=([FAKE], None, None, ws_dir, False)), \
+                mock.patch.dict(os.environ, {"FAKE_AGY_PROMPT_LOG": str(explicit_log)}):
+            client2 = m.AgyACPClient(command=sys.executable, args=[FAKE], acp_cwd=str(real_cwd))
+            try:
+                client2.chat.completions.create(
+                    model="gemini-4-neon", messages=[{"role": "user", "content": "hi"}], timeout=60)
+            finally:
+                client2.close()
+        explicit_logged = [json.loads(line) for line in explicit_log.read_text(encoding="utf-8").splitlines()]
+        self.assertNotIn("Hermes working directory:", explicit_logged[0])
+
+    def test_discard_conversation_and_log_pruning(self):
+        import sqlite3
+
+        app_dir = Path(self.tmp) / "app"
+        cli_dir = app_dir / "hermes-acp"
+        sid = "12345678-1234-4123-8123-123456789abc"
+        other = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+        (app_dir / "conversations").mkdir(parents=True)
+        (app_dir / "brain" / sid).mkdir(parents=True)
+        (app_dir / "brain" / other).mkdir(parents=True)
+        (app_dir / "annotations").mkdir(parents=True)
+        for suffix in (".db", ".db-wal", ".db-shm"):
+            (app_dir / "conversations" / f"{sid}{suffix}").write_text("x", encoding="utf-8")
+            (app_dir / "conversations" / f"{other}{suffix}").write_text("y", encoding="utf-8")
+        (app_dir / "brain" / sid / "note.txt").write_text("a", encoding="utf-8")
+        (app_dir / "annotations" / f"{sid}.pbtxt").write_text("a", encoding="utf-8")
+        (app_dir / "annotations" / f"{other}.pbtxt").write_text("b", encoding="utf-8")
+        db_path = app_dir / "conversation_summaries.db"
+        with sqlite3.connect(str(db_path)) as conn:
+            conn.execute("CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT)")
+            conn.execute("INSERT INTO conversation_summaries VALUES (?, ?)", (sid, "drop"))
+            conn.execute("INSERT INTO conversation_summaries VALUES (?, ?)", (other, "keep"))
+        pb_path = app_dir / "jetbox_summaries_proto.pb"
+        pb_path.write_bytes(self._encode_pb_entries([(sid, b"drop"), (other, b"keep")]))
+
+        # Non-UUID ids and HERMES_AGY_ACP_KEEP_HISTORY=1 leave everything intact.
+        m._discard_conversation(app_dir, "../evil")
+        with mock.patch.dict(os.environ, {"HERMES_AGY_ACP_KEEP_HISTORY": "1"}):
+            m._discard_conversation(app_dir, sid)
+        self.assertTrue((app_dir / "conversations" / f"{sid}.db").exists())
+
+        with mock.patch.dict(os.environ, {"HERMES_AGY_ACP_KEEP_HISTORY": "0"}):
+            m._discard_conversation(app_dir, sid)
+        self.assertEqual(list((app_dir / "conversations").glob(f"{sid}.db*")), [])
+        self.assertFalse((app_dir / "brain" / sid).exists())
+        self.assertFalse((app_dir / "annotations" / f"{sid}.pbtxt").exists())
+        self.assertTrue((app_dir / "conversations" / f"{other}.db").exists())
+        self.assertTrue((app_dir / "brain" / other).exists())
+        with sqlite3.connect(str(db_path)) as conn:
+            rows = conn.execute("SELECT conversation_id FROM conversation_summaries").fetchall()
+        self.assertEqual(rows, [(other,)])
+        self.assertEqual(pb_path.read_bytes(), self._encode_pb_entries([(other, b"keep")]))
+
+        # Unknown top-level protobuf tag leaves file untouched.
+        unknown_pb = Path(self.tmp) / "unknown.pb"
+        raw_unknown = b"\x12\x03abc"
+        unknown_pb.write_bytes(raw_unknown)
+        self.assertFalse(m._strip_pb_summary_entry(unknown_pb, sid))
+        self.assertEqual(unknown_pb.read_bytes(), raw_unknown)
+
+        # Log pruning keeps only newest N files.
+        log_dir = cli_dir / "log"
+        log_dir.mkdir(parents=True)
+        for idx in range(6):
+            p = log_dir / f"acp-server-20261217_00000{idx}-1.log"
+            p.write_text(str(idx), encoding="utf-8")
+            os.utime(p, (1000 + idx, 1000 + idx))
+        m._prune_logs(cli_dir, keep=3)
+        remaining = sorted(p.name for p in log_dir.glob("acp-server-*.log"))
+        self.assertEqual(remaining, [f"acp-server-20261217_00000{i}-1.log" for i in (3, 4, 5)])
+
+    def test_images_forward_over_acp_block_ssrf_and_only_send_new_turn_images(self):
+        client = m.AgyACPClient(command=sys.executable, args=[FAKE], acp_cwd=self.tmp)
+        data_url = f"data:image/png;base64,{self._RED_PNG_B64}"
+        user1 = {"role": "user", "content": [
+            {"type": "text", "text": "describe these"},
+            {"type": "image_url", "image_url": {"url": data_url}},
+            {"type": "image_url", "image_url": {"url": "http://127.0.0.1/private.png"}},
+        ]}
+        original_snapshot = json.dumps(user1)
+        try:
+            first = client.chat.completions.create(
+                model="gemini-4-neon", messages=[user1], timeout=60, agy_session_scope="img-scope")
+            state1 = json.loads(first.choices[0].message.content[len("STATE "):])
+            self.assertEqual(len(state1["images"]), 1)
+            self.assertEqual(state1["images"][0]["mimeType"], "image/png")
+            self.assertEqual(json.dumps(user1), original_snapshot, "caller message was mutated")
+            # Follow-up user turn reuses parked session and does not resend Turn 1's image.
+            assistant1 = {"role": "assistant", "content": first.choices[0].message.content}
+            user2 = {"role": "user", "content": "now repeat in uppercase"}
+            second = client.chat.completions.create(
+                model="gemini-4-neon", messages=[user1, assistant1, user2], timeout=60, agy_session_scope="img-scope")
+            state2 = json.loads(second.choices[0].message.content[len("STATE "):])
+            self.assertEqual(state2["images"], [])
+        finally:
+            client.close()
+
+    def test_error_classification_and_cached_usage_reset_at(self):
+        from agent.account_usage import AccountUsageSnapshot, AccountUsageWindow
+        from agent.error_classifier import FailoverReason, classify_api_error
+
+        profile = profile_module().agy_cli
+        past = datetime.now(timezone.utc) - timedelta(hours=1)
+        future = datetime.now(timezone.utc) + timedelta(hours=3)
+        snap = AccountUsageSnapshot(
+            provider="agy-cli", source="agy usage", title="Antigravity",
+            fetched_at=datetime.now(timezone.utc),
+            windows=(
+                AccountUsageWindow(label="Gemini Models - 5h", used_percent=100.0, reset_at=past, scope="model"),
+                AccountUsageWindow(label="Gemini Models - Weekly", used_percent=100.0, reset_at=future, scope="model"),
+            ),
+        )
+        with mock.patch("providers.get_provider_profile", return_value=profile), \
+                mock.patch.dict(m._LAST_USAGE_CACHE, clear=True):
+            m._cache_usage_snapshot(snap)
+            cancelled = classify_api_error(RuntimeError("Antigravity ACP request was cancelled."), provider="agy-cli")
+            self.assertFalse(cancelled.retryable)
+            self.assertFalse(cancelled.should_fallback)
+            overflow = classify_api_error(
+                RuntimeError("Antigravity ACP session/prompt failed: The input token count exceeds the maximum number of tokens"),
+                provider="agy-cli")
+            self.assertEqual(overflow.reason, FailoverReason.context_overflow)
+            self.assertTrue(overflow.should_compress)
+            auth_err = classify_api_error(
+                RuntimeError("Antigravity ACP session/new failed: Authentication required."), provider="agy-cli")
+            self.assertEqual(auth_err.reason, FailoverReason.auth)
+            self.assertFalse(auth_err.retryable)
+            # Skips expired past window (even at 100%) and picks the future window.
+            quota = classify_api_error(
+                RuntimeError("Antigravity ACP session/prompt failed: RESOURCE_EXHAUSTED: Quota exceeded"),
+                provider="agy-cli", model="gemini-4-neon")
+            self.assertEqual(quota.reason, FailoverReason.rate_limit)
+            self.assertAlmostEqual(quota.error_context["reset_at"], future.timestamp(), delta=1.0)
+            # Empty-message HTTP 429 still classifies as rate_limit.
+            empty_429 = m.classify_agy_error(RuntimeError(""), status_code=429, model="gemini-4-neon")
+            assert empty_429 is not None
+            self.assertEqual(empty_429["reason"], "rate_limit")
+            # Cross-HOME isolation: another HOME must not see this account's cached usage snapshot.
+            with mock.patch.object(m, "_real_home", return_value="/synthetic/other-home"):
+                self.assertIsNone(m.peek_cached_agy_usage())
+
+    def test_profile_caches_discovery_and_status_supports_vision_aux_and_auth_handler(self):
+        import io
+        from agent.models_dev import get_model_capabilities
+
+        profile = profile_module().agy_cli
+        profile.invalidate_catalog_cache()
+        self.assertEqual(profile.default_aux_model, "gemini-4-hydrogen")
+        self.assertTrue(getattr(profile, "ambient_credentials", False))
+        self.assertTrue(profile.supports_vision)
+        with mock.patch("providers.get_provider_profile", return_value=profile):
+            for model in profile.fallback_models:
+                caps = get_model_capabilities(profile.name, model, config={})
+                assert caps is not None
+                self.assertIs(caps.supports_vision, True)
+
+        # Discovery caches across discover_models + fetch_models and clears on invalidate_catalog_cache.
+        fake_client = m.AgyACPClient(command=sys.executable, args=[FAKE], acp_cwd=self.tmp)
+        with mock.patch.object(profile, "_client_from_creds", side_effect=lambda: m.AgyACPClient(
+                command=sys.executable, args=[FAKE], acp_cwd=self.tmp)), \
+                mock.patch.object(m.AgyACPClient, "list_model_entries", wraps=fake_client.list_model_entries) as spy:
+            rows1 = profile.discover_models()
+            ids1 = profile.fetch_models()
+            self.assertEqual([r["id"] for r in rows1], ids1)
+            self.assertEqual(spy.call_count, 1)
+            profile.invalidate_catalog_cache()
+            profile.discover_models()
+            self.assertEqual(spy.call_count, 2)
+        fake_client.close()
+
+        # Single-flight waiter never receives expired entries when leader refresh fails.
+        profile.invalidate_catalog_cache()
+        started = threading.Event()
+        release = threading.Event()
+
+        def slow_fail(*_args, **_kwargs):
+            started.set()
+            release.wait(timeout=5)
+            raise RuntimeError("probe failed")
+
+        with mock.patch.object(profile, "_client_from_creds", side_effect=lambda: m.AgyACPClient(
+                command=sys.executable, args=[FAKE], acp_cwd=self.tmp)):
+            rows_seed = profile.discover_models()
+            self.assertTrue(rows_seed)
+            # Force cache expiry.
+            with profile._probe_lock:
+                for key, (_, val) in list(profile._models_cache.items()):
+                    profile._models_cache[key] = (time.monotonic() - 10.0, val)
+            with mock.patch.object(m.AgyACPClient, "list_model_entries", side_effect=slow_fail):
+                results: list[object] = []
+                t1 = threading.Thread(target=lambda: results.append(profile.discover_models()))
+                t1.start()
+                self.assertTrue(started.wait(timeout=5))
+                t2 = threading.Thread(target=lambda: results.append(profile.discover_models()))
+                t2.start()
+                time.sleep(0.05)
+                release.set()
+                t1.join(timeout=5)
+                t2.join(timeout=5)
+            self.assertEqual(results, [None, None])
+
+        # _client_from_creds must not swallow real auth errors.
+        with mock.patch("hermes_cli.auth.resolve_external_process_provider_credentials",
+                        side_effect=RuntimeError("auth error")):
+            with self.assertRaises(RuntimeError):
+                profile._client_from_creds()
+
+        # setup_status caches positive results only and isolates by HOME.
+        with mock.patch.object(m, "resolve_agy_executable", return_value="/synthetic/agy"), \
+                mock.patch.object(m, "_real_home", return_value="/synthetic/home-a"), \
+                mock.patch.object(m, "agy_setup_status", side_effect=[
+                    {"available": True, "logged_in": False, "plan": "", "detail": "out", "login_command": ["/synthetic/agy", "login"]},
+                    {"available": True, "logged_in": True, "plan": "", "detail": "", "login_command": ["/synthetic/agy", "login"]},
+                    {"available": True, "logged_in": False, "plan": "", "detail": "other", "login_command": ["/synthetic/agy", "login"]},
+                ]) as status_mock:
+            self.assertFalse(profile.setup_status()["logged_in"])
+            self.assertTrue(profile.setup_status()["logged_in"])
+            self.assertTrue(profile.setup_status()["logged_in"])  # cached hit
+            with mock.patch.object(m, "_real_home", return_value="/synthetic/home-b"):
+                self.assertFalse(profile.setup_status()["logged_in"])
+            self.assertEqual(status_mock.call_count, 3)
+
+        # auth_handler handles add, logout, and status (fresh usage), declining unknown actions.
+        buf = io.StringIO()
+        with mock.patch("sys.stdout", buf):
+            self.assertTrue(profile.auth_handler("add", SimpleNamespace()))
+        self.assertIn("agy login", buf.getvalue())
+        buf = io.StringIO()
+        with mock.patch("sys.stdout", buf):
+            self.assertTrue(profile.auth_handler("logout", SimpleNamespace()))
+        self.assertIn("agy logout", buf.getvalue())
+        buf = io.StringIO()
+        with mock.patch("sys.stdout", buf), \
+                mock.patch.object(profile, "setup_status", return_value={
+                    "available": True, "logged_in": True, "login_command": ["/usr/local/bin/agy", "login"]}), \
+                mock.patch.object(m, "fetch_agy_usage", return_value=None) as usage_mock:
+            self.assertTrue(profile.auth_handler("status", SimpleNamespace()))
+            usage_mock.assert_called_once()
+        self.assertIn("agy-cli: logged in", buf.getvalue())
+        self.assertFalse(profile.auth_handler("refresh", SimpleNamespace()))
+
+    def test_resolve_agy_executable_falls_back_to_local_bin_when_missing_from_path(self):
+        fake_home = Path(self.tmp) / "home"
+        local_bin = fake_home / ".local" / "bin"
+        local_bin.mkdir(parents=True)
+        agy_bin = local_bin / "agy"
+        agy_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+        if os.name != "nt":
+            # Non-executable file must be refused on POSIX.
+            os.chmod(agy_bin, 0o644)
+            with mock.patch.object(m, "_real_home", return_value=str(fake_home)), \
+                    mock.patch.object(m.shutil, "which", return_value=None), \
+                    mock.patch.dict(os.environ, {"PATH": "/usr/bin:/bin"}):
+                self.assertIsNone(m.resolve_agy_executable("agy"))
+            os.chmod(agy_bin, 0o755)
+        with mock.patch.object(m, "_real_home", return_value=str(fake_home)), \
+                mock.patch.object(m.shutil, "which", return_value=None), \
+                mock.patch.dict(os.environ, {"PATH": "/usr/bin:/bin"}):
+            self.assertEqual(m.resolve_agy_executable("agy"), str(agy_bin))
+        # cwd == $HOME (default systemd --user / fresh shell) must STILL resolve ~/.local/bin/agy.
+        with mock.patch.object(m, "_real_home", return_value=str(fake_home)), \
+                mock.patch.object(m.Path, "cwd", return_value=fake_home), \
+                mock.patch.object(m.shutil, "which", return_value=None), \
+                mock.patch.dict(os.environ, {"PATH": "/usr/bin:/bin"}):
+            self.assertEqual(m.resolve_agy_executable("agy"), str(agy_bin))
+        # Temp dir must never be trusted for ~/.local/bin fallback.
+        with mock.patch.object(m, "_real_home", return_value=tempfile.gettempdir()), \
+                mock.patch.object(m.shutil, "which", return_value=None), \
+                mock.patch.dict(os.environ, {"PATH": "/usr/bin:/bin"}):
+            self.assertIsNone(m.resolve_agy_executable("agy"))
+        # Windows prefers .exe/.cmd/.bat ahead of an extensionless POSIX shim.
+        agy_exe = local_bin / "agy.exe"
+        agy_exe.write_text("MZ", encoding="utf-8")
+        with mock.patch.object(m, "IS_WINDOWS", True), \
+                mock.patch.object(m, "_real_home", return_value=str(fake_home)), \
+                mock.patch.object(m.shutil, "which", return_value=None), \
+                mock.patch.dict(os.environ, {"PATH": "/usr/bin"}):
+            self.assertEqual(m.resolve_agy_executable("agy"), str(agy_exe))
+
+    def test_child_env_scrubs_provider_and_hermes_secrets(self):
+        with mock.patch.dict(os.environ, {
+            "OPENAI_API_KEY": "sk-secret", "GH_TOKEN": "ghp_secret",
+            "API_SERVER_KEY": "tier1-secret", "FEISHU_ENCRYPT_KEY": "feishu-secret",
+            "GOOGLE_CHAT_SERVICE_ACCOUNT_JSON": "{}", "HERMES_GOOGLE_DPOP_PRIVATE_JWK": "jwk",
+            "GATEWAY_ALLOW_ALL_USERS": "1", "OP_SESSION_team": "op-sess",
+            "AGY_AUTH_COOKIE": "cookie-val",
+            "HERMES_DASHBOARD_SESSION_TOKEN": "tok", "OPENAI_BASE_URL": "https://internal.example",
+            "GOOGLE_APPLICATION_CREDENTIALS": "/tmp/sa.json", "SAFE_VAR": "keep",
+        }, clear=False):
+            env = m.child_env()
+        for key in ("OPENAI_API_KEY", "GH_TOKEN", "API_SERVER_KEY", "FEISHU_ENCRYPT_KEY",
+                    "GOOGLE_CHAT_SERVICE_ACCOUNT_JSON", "HERMES_GOOGLE_DPOP_PRIVATE_JWK",
+                    "GATEWAY_ALLOW_ALL_USERS", "OP_SESSION_team", "AGY_AUTH_COOKIE",
+                    "HERMES_DASHBOARD_SESSION_TOKEN", "OPENAI_BASE_URL", "GOOGLE_APPLICATION_CREDENTIALS"):
+            self.assertNotIn(key, env)
+        self.assertEqual(env.get("SAFE_VAR"), "keep")
+        self.assertEqual(env.get("AGY_CLI_DISABLE_AUTO_UPDATE"), "true")
+        # Fail-closed fallback allowlist drops arbitrary unknown variables and AGY_AUTH_COOKIE.
+        with mock.patch.dict(os.environ, {
+            "PATH": "/usr/bin", "API_SERVER_KEY": "secret", "ARBITRARY_CUSTOM_VAR": "drop-me",
+            "AGY_AUTH_COOKIE": "cookie-val", "AGY_CLI_SAFE_OPT": "1",
+        }, clear=True):
+            fallback = m._fallback_child_env()
+        self.assertEqual(fallback.get("PATH"), "/usr/bin")
+        self.assertEqual(fallback.get("AGY_CLI_SAFE_OPT"), "1")
+        self.assertNotIn("API_SERVER_KEY", fallback)
+        self.assertNotIn("AGY_AUTH_COOKIE", fallback)
+        self.assertNotIn("ARBITRARY_CUSTOM_VAR", fallback)
+
+    def test_send_session_close_handles_closed_stdin_value_error_without_skipping_teardown(self):
+        closed_events: list[str] = []
+        stack = m.contextlib.ExitStack()
+        stack.callback(lambda: closed_events.append("stack_closed"))
+        fake_proc = mock.Mock(spec=m.subprocess.Popen)
+        fake_proc.poll.return_value = None
+        fake_proc.stdin = None
+
+        def raising_request(_method, _params):
+            raise ValueError("I/O operation on closed file.")
+
+        channel = m._Continuation(
+            stack=stack, session={"sessionId": "s1"}, request=raising_request,
+            proc=fake_proc, session_id="s1", app_data_dir=None,
+        )
+        m.AgyACPClient._close_channel(channel, graceful=True)
+        self.assertEqual(closed_events, ["stack_closed"])
+
+    def test_symlink_safety_and_pb_last_field_wins(self):
+        # Protobuf last-field-wins: field 1 set to drop_id then overwritten with keep_id must be kept.
+        drop_id = "12345678-1234-4123-8123-123456789abc"
+        keep_id = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+        dup_body = (b"\x0a" + bytes([len(drop_id)]) + drop_id.encode()
+                    + b"\x0a" + bytes([len(keep_id)]) + keep_id.encode())
+        dup_pb = Path(self.tmp) / "dup.pb"
+        dup_pb.write_bytes(b"\x0a" + bytes([len(dup_body)]) + dup_body)
+        self.assertFalse(m._strip_pb_summary_entry(dup_pb, drop_id))
+        self.assertTrue(m._strip_pb_summary_entry(dup_pb, keep_id))
+        self.assertEqual(dup_pb.read_bytes(), b"")
+
+        if os.name != "nt":
+            outside = Path(self.tmp) / "outside"
+            outside.mkdir()
+            victim = outside / "keep.txt"
+            victim.write_text("do-not-delete", encoding="utf-8")
+            # Symlinked isolated dir must be refused.
+            iso_root = Path(self.tmp) / "iso"
+            (iso_root / "gemini").mkdir(parents=True)
+            os.symlink(outside, iso_root / "gemini" / "config")
+            with self.assertRaises(OSError):
+                m._prepare_isolated_dirs(iso_root)
+            # Symlinked brain/sid inside app_data_dir must never be followed by _discard_conversation.
+            app_dir = Path(self.tmp) / "app-sym"
+            (app_dir / "brain").mkdir(parents=True)
+            os.symlink(outside, app_dir / "brain" / drop_id)
+            with mock.patch.dict(os.environ, {"HERMES_AGY_ACP_KEEP_HISTORY": "0"}):
+                m._discard_conversation(app_dir, drop_id)
+            self.assertTrue(victim.is_file())
+            # Broken symlink in log dir must not abort pruning regular logs.
+            cli_dir = Path(self.tmp) / "cli-sym"
+            log_dir = cli_dir / "log"
+            log_dir.mkdir(parents=True)
+            os.symlink(Path(self.tmp) / "does-not-exist", log_dir / "acp-server-broken.log")
+            for idx in range(4):
+                p = log_dir / f"acp-server-20261217_00000{idx}-1.log"
+                p.write_text(str(idx), encoding="utf-8")
+                os.utime(p, (1000 + idx, 1000 + idx))
+            m._prune_logs(cli_dir, keep=2)
+            self.assertTrue(os.path.islink(log_dir / "acp-server-broken.log"))
+            remaining = sorted(p.name for p in log_dir.glob("acp-server-*.log") if not os.path.islink(p))
+            self.assertEqual(remaining, ["acp-server-20261217_000002-1.log", "acp-server-20261217_000003-1.log"])
+
+    def test_image_fetch_rejects_gzip_spoofed_mime_oversize_data_and_per_turn_cap(self):
+        import base64
+        import gzip
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        import httpx
+
+        png_bytes = base64.b64decode(self._RED_PNG_B64)
+        gzipped_png = gzip.compress(png_bytes)
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                return
+
+            def do_GET(self):
+                if self.path == "/ok.png":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "image/png")
+                    self.send_header("Content-Length", str(len(png_bytes)))
+                    self.end_headers()
+                    self.wfile.write(png_bytes)
+                elif self.path == "/gzip.png":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "image/png")
+                    self.send_header("Content-Encoding", "gzip")
+                    self.send_header("Content-Length", str(len(gzipped_png)))
+                    self.end_headers()
+                    self.wfile.write(gzipped_png)
+                elif self.path == "/spoof.png":
+                    body = b"<html>not a png</html>"
+                    self.send_response(200)
+                    self.send_header("Content-Type", "image/png")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                elif self.path == "/redir.png":
+                    self.send_response(302)
+                    self.send_header("Location", "/ok.png")
+                    self.end_headers()
+                elif self.path == "/slow.png":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "image/png")
+                    self.end_headers()
+                    for byte in png_bytes[:8]:
+                        try:
+                            self.wfile.write(bytes([byte]))
+                            self.wfile.flush()
+                        except OSError:
+                            return
+                        time.sleep(0.08)
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+        server = HTTPServer(("127.0.0.1", 0), Handler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with mock.patch("utils.url_safety.is_safe_url", return_value=True), \
+                    mock.patch("utils.url_safety.create_ssrf_safe_client",
+                               side_effect=lambda **kw: httpx.Client(**kw)), \
+                    mock.patch("tools.website_policy.check_website_access", return_value=None):
+                ok = m._decode_image_url(f"http://127.0.0.1:{port}/ok.png")
+                assert ok is not None
+                self.assertEqual(ok[0], "image/png")
+                self.assertEqual(ok[2], len(png_bytes))
+                self.assertIsNone(m._decode_image_url(f"http://127.0.0.1:{port}/gzip.png"))
+                self.assertIsNone(m._decode_image_url(f"http://127.0.0.1:{port}/spoof.png"))
+                self.assertIsNone(m._decode_image_url(f"http://127.0.0.1:{port}/redir.png"))
+                self.assertIsNone(m._decode_image_url(
+                    f"http://127.0.0.1:{port}/slow.png", deadline=time.monotonic() + 0.15))
+        finally:
+            server.shutdown()
+            server.server_close()
+
+        # Spoofed data: image (valid base64, non-PNG bytes) and oversized data: URL are rejected.
+        fake_b64 = base64.b64encode(b"not an image at all").decode("ascii")
+        self.assertIsNone(m._decode_image_url(f"data:image/png;base64,{fake_b64}"))
+        self.assertIsNone(m._decode_image_url("data:image/png;base64," + "A" * (m._MAX_DATA_URL_CHARS + 10)))
+
+        # Malformed IPv6 URL must return None rather than raising ValueError from website policy.
+        self.assertIsNone(m._decode_image_url("http://[::1/a.png"))
+
+        # Per-turn image cap limits BOTH succeeded AND failing attempts.
+        data_url = f"data:image/png;base64,{self._RED_PNG_B64}"
+        parts = [{"type": "image_url", "image_url": {"url": data_url}} for _ in range(m._MAX_IMAGES_PER_TURN + 3)]
+        rewritten, imgs = m._extract_images([{"role": "user", "content": parts}])
+        self.assertEqual(len(imgs), m._MAX_IMAGES_PER_TURN)
+        self.assertIn("per-turn image limit reached", rewritten[0]["content"][-1])
+
+        bad_parts = [{"type": "image_url", "image_url": {"url": f"https://example.invalid/{i}.png"}}
+                     for i in range(m._MAX_IMAGES_PER_TURN + 5)]
+        with mock.patch.object(m, "_decode_image_url", return_value=None) as decode_mock:
+            rewritten_bad, imgs_bad = m._extract_images([{"role": "user", "content": bad_parts}])
+        self.assertEqual(decode_mock.call_count, m._MAX_IMAGES_PER_TURN)
+        self.assertEqual(imgs_bad, [])
+        self.assertIn("per-turn image limit reached", rewritten_bad[0]["content"][-1])
+
+        # httpx.Timeout produces a finite deadline passed to _decode_image_url.
+        self.assertEqual(m._timeout_seconds(httpx.Timeout(10.0, read=45.0)), 45.0)
+        seen_deadlines: list[float | None] = []
+
+        def capture_deadline(url, *, deadline=None, cancel_check=None, max_bytes=m._MAX_IMAGE_BYTES):
+            seen_deadlines.append(deadline)
+            return None
+
+        client = m.AgyACPClient(command=sys.executable, args=[FAKE], acp_cwd=self.tmp)
+        try:
+            with mock.patch.object(m, "_decode_image_url", side_effect=capture_deadline):
+                client.chat.completions.create(
+                    model="gemini-4-neon",
+                    messages=[{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "https://example.invalid/a.png"}}]}],
+                    timeout=httpx.Timeout(10.0, read=60.0),
+                )
+        finally:
+            client.close()
+        self.assertEqual(len(seen_deadlines), 1)
+        self.assertIsNotNone(seen_deadlines[0])
+
+        # Non-ASCII nonce in echoed tool call must return False without raising TypeError.
+        non_ascii_call = SimpleNamespace(function=SimpleNamespace(
+            name="skills_list", arguments=json.dumps({"_agy_nonce": "café1234"})))
+        self.assertFalse(m.AgyACPClient._valid_tool_call(non_ascii_call, frozenset({"skills_list"}), "deadbeef"))
 
 
 if __name__ == "__main__":

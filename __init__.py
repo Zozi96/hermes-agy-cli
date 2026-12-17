@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import dataclasses
 import hashlib
+import threading
+import time
 from typing import Any
 
 from providers import register_provider
@@ -25,6 +27,8 @@ _FAMILIES = (
 )
 # agy runs its Orchestrator models on a fixed reasoning budget: no thought_level, no effort-suffixed ids.
 _FIXED_BUDGET_PREFIX = "gemini-pro-orchestrator"
+_MODELS_CACHE_TTL_SECONDS = 300.0
+_STATUS_TRUE_TTL_SECONDS = 60.0
 
 
 def _fixed_budget(model: str | None) -> bool:
@@ -41,8 +45,53 @@ def _requested_effort(reasoning_config: dict | None) -> str | None:
     return str(reasoning_config.get("effort") or "").strip().lower() or None
 
 
+def _classify_error(*args: Any, **kwargs: Any) -> Any:
+    from .agy_acp_client import classify_agy_error
+
+    return classify_agy_error(*args, **kwargs)
+
+
+def _auth_handler(action: str, args: Any) -> bool:
+    from .agy_acp_client import fetch_agy_usage
+
+    if action == "add":
+        print("Antigravity (agy-cli) uses the CLI's own login. Run `agy login` to sign in.")
+        return True
+    if action == "logout":
+        print("Antigravity (agy-cli) uses the CLI's own login. Run `agy logout` to sign out.")
+        return True
+    if action == "status":
+        status = agy_cli.setup_status(force_refresh=True)
+        if not status.get("available"):
+            print(f"agy-cli: unavailable ({status.get('detail') or 'agy binary not found'})")
+            return True
+        if not status.get("logged_in"):
+            print(f"agy-cli: logged out ({status.get('detail') or 'run `agy login`'})")
+            return True
+        print("agy-cli: logged in")
+        login_cmd = status.get("login_command")
+        if isinstance(login_cmd, list) and login_cmd:
+            print(f"  binary: {login_cmd[0]}")
+        snap = fetch_agy_usage(agy_cli.name)
+        windows = getattr(snap, "windows", ()) or ()
+        for window in windows:
+            label = getattr(window, "label", "")
+            used = getattr(window, "used_percent", None)
+            if label and isinstance(used, (int, float)):
+                print(f"  {label}: {100.0 - float(used):.1f}% remaining")
+        return True
+    return False
+
+
 class AgyACPProfile(ProviderProfile):
     """Google Antigravity subscription via the signed-in ``agy`` CLI."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._probe_lock = threading.Lock()
+        self._models_cache: dict[tuple[str, str, str, tuple[str, ...]], tuple[float, list[dict[str, Any]]]] = {}
+        self._models_inflight: dict[tuple[str, str, str, tuple[str, ...]], threading.Event] = {}
+        self._status_cache: dict[tuple[str, str], tuple[float, dict[str, Any]]] = {}
 
     def create_client(self, **client_kwargs: Any) -> Any:
         from .agy_acp_client import AgyACPClient
@@ -88,9 +137,25 @@ class AgyACPProfile(ProviderProfile):
         return next((size for prefix, size in _CONTEXT if text.startswith(prefix)), None)
 
     def setup_status(self, **kwargs: Any) -> dict[str, Any]:
-        from .agy_acp_client import agy_setup_status
+        from .agy_acp_client import _real_home, agy_setup_status, resolve_agy_executable
 
-        return agy_setup_status(**kwargs)
+        force_refresh = bool(kwargs.pop("force_refresh", False))
+        command = kwargs.get("command")
+        executable = resolve_agy_executable(command) or str(command or "")
+        cache_key = (_real_home(), executable) if executable else None
+        if not force_refresh and cache_key is not None:
+            with self._probe_lock:
+                cached = self._status_cache.get(cache_key)
+                if cached is not None and time.monotonic() < cached[0]:
+                    return dict(cached[1])
+        result = agy_setup_status(**kwargs)
+        if result.get("available") and result.get("logged_in") and cache_key is not None:
+            with self._probe_lock:
+                self._status_cache[cache_key] = (time.monotonic() + _STATUS_TRUE_TTL_SECONDS, dict(result))
+        elif cache_key is not None:
+            with self._probe_lock:
+                self._status_cache.pop(cache_key, None)
+        return result
 
     def account_usage_policy(self):
         return {"fetch_mode": "on_demand", "display_mode": "persistent", "show_in_status": True,
@@ -110,39 +175,110 @@ class AgyACPProfile(ProviderProfile):
     def _client_from_creds(self) -> Any | None:
         try:
             from hermes_cli.auth import resolve_external_process_provider_credentials
-
-            creds = resolve_external_process_provider_credentials(self.name)
-        except Exception:  # older/newer Hermes without this helper: the client resolves the binary itself
+        except (ImportError, AttributeError):
+            # Older/newer Hermes without this helper: let the client resolve the binary itself.
             return self.create_client()
+        creds = resolve_external_process_provider_credentials(self.name)
         if not str(creds.get("base_url") or "").startswith(("process://", "acp://")):
             return None
         return self.create_client(api_key=creds.get("api_key"), base_url=creds.get("base_url"),
                                   command=creds.get("command"), args=creds.get("args"))
 
+    def invalidate_catalog_cache(self) -> None:
+        with self._probe_lock:
+            self._models_cache.clear()
+            self._status_cache.clear()
+
     def discover_models(self, **kwargs: Any) -> list[dict[str, Any]] | None:
+        from .agy_acp_client import _real_home
+
+        force_refresh = bool(kwargs.get("force_refresh", False))
+        timeout = float(kwargs.get("timeout") or 30)
         try:
             client = self._client_from_creds()
-            return (client.list_model_entries(timeout_seconds=float(kwargs.get("timeout") or 30)) or None) if client else None
         except Exception:
             return None
+        if client is None:
+            return None
+        try:
+            from hermes_constants import get_hermes_home
+
+            home = str(get_hermes_home() or "")
+        except Exception:
+            home = ""
+        cache_key = (home, _real_home(), str(getattr(client, "_acp_command", "")), tuple(getattr(client, "_acp_args", ())))
+        event: threading.Event | None = None
+        waiter: threading.Event | None = None
+        with self._probe_lock:
+            now = time.monotonic()
+            cached = self._models_cache.get(cache_key)
+            if not force_refresh and cached is not None and now < cached[0]:
+                client.close()
+                return [dict(row) for row in cached[1]]
+            waiter = self._models_inflight.get(cache_key)
+            if waiter is None:
+                if force_refresh or (cached is not None and now >= cached[0]):
+                    self._models_cache.pop(cache_key, None)
+                event = threading.Event()
+                self._models_inflight[cache_key] = event
+        if waiter is not None:
+            client.close()
+            if not waiter.wait(timeout=max(timeout, 1.0)):
+                return None
+            with self._probe_lock:
+                cached = self._models_cache.get(cache_key)
+                if cached is not None and time.monotonic() < cached[0]:
+                    return [dict(row) for row in cached[1]]
+            return None
+        try:
+            rows = client.list_model_entries(timeout_seconds=timeout) or None
+            with self._probe_lock:
+                if rows:
+                    self._models_cache[cache_key] = (
+                        time.monotonic() + _MODELS_CACHE_TTL_SECONDS, [dict(row) for row in rows])
+                else:
+                    self._models_cache.pop(cache_key, None)
+            return rows
+        except Exception:
+            with self._probe_lock:
+                self._models_cache.pop(cache_key, None)
+            return None
+        finally:
+            client.close()
+            with self._probe_lock:
+                if self._models_inflight.get(cache_key) is event:
+                    self._models_inflight.pop(cache_key, None)
+            if event is not None:
+                event.set()
 
     def fetch_models(self, *, api_key: str | None = None, base_url: str | None = None, timeout: float = 30.0) -> list[str] | None:
-        """Live model ids from a short ``session/new``; None when agy is missing or signed out."""
-        try:
-            client = self._client_from_creds()
-            return (client.list_models(timeout_seconds=timeout) or None) if client else None
-        except Exception:
+        """Live model ids from a cached short ``session/new``; None when agy is missing or signed out."""
+        rows = self.discover_models(timeout=timeout)
+        if not rows:
             return None
+        return [str(row["id"]) for row in rows if isinstance(row, dict) and row.get("id")] or None
 
 
 _CAN_STREAM = hasattr(ProviderProfile, "supports_streaming")
 _PROFILE_FIELDS = ({f.name for f in dataclasses.fields(ProviderProfile)}
                    if dataclasses.is_dataclass(ProviderProfile) else set())
-# Hide the effort controls of the fixed-budget models in the model picker and `hermes model`.
-# Only passed to a Hermes whose profile knows the field: an older one would reject the keyword.
-_REASONING_DECLARATIONS = {
-    "model_capabilities": {m: {"supports_reasoning": False} for m in _FAMILIES if _fixed_budget(m)},
+# Declare vision support for all Antigravity families, and hide effort controls on fixed-budget
+# Orchestrator models. Only pass fields this Hermes release's ProviderProfile knows.
+_MODEL_CAPABILITIES = {
+    model: ({"supports_reasoning": False, "supports_vision": True} if _fixed_budget(model)
+            else {"supports_vision": True})
+    for model in _FAMILIES
+}
+_OPTIONAL_PROFILE_FIELDS: dict[str, Any] = {
+    "supports_streaming": True,
+    "supports_vision": True,
+    "supports_vision_tool_messages": True,
+    "default_aux_model": "gemini-4-hydrogen",
+    "ambient_credentials": True,
+    "model_capabilities": _MODEL_CAPABILITIES,
     "setup_reasoning_efforts": lambda model: () if _fixed_budget(model) else None,
+    "classify_api_error": _classify_error,
+    "auth_handler": _auth_handler,
 }
 
 agy_cli = AgyACPProfile(
@@ -163,8 +299,7 @@ agy_cli = AgyACPProfile(
     process_args_env_var="HERMES_AGY_ACP_ARGS",
     login_args=("login",),
     fallback_models=_FAMILIES,
-    **({"supports_streaming": True} if _CAN_STREAM else {}),
-    **{key: value for key, value in _REASONING_DECLARATIONS.items() if key in _PROFILE_FIELDS},
+    **{key: value for key, value in _OPTIONAL_PROFILE_FIELDS.items() if key in _PROFILE_FIELDS},
 )
 
 register_provider(agy_cli)

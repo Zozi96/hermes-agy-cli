@@ -23,9 +23,12 @@ them degrades to local fallbacks instead of failing to load.
 
 from __future__ import annotations
 
+import base64
+import binascii
 import contextlib
 import contextvars
 import hashlib
+import hmac
 import itertools
 import json
 import logging
@@ -36,13 +39,18 @@ import re
 import secrets
 import shutil
 import signal
+import sqlite3
+import stat
 import subprocess
+import tempfile
 import threading
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Callable
+from urllib.parse import urlparse
 
 from agent.acp_client import ACPClient
 
@@ -69,7 +77,27 @@ _PART_HEADER_RESERVE = 400
 # 300 s test runs ended. ``HERMES_AGY_ACP_IDLE_SECONDS`` overrides.
 _IDLE_SECONDS = 1800.0
 _REUSE_OFF = {"0", "false", "no", "off"}
-_SECRET_NAME = re.compile(r"(?i)(api[_-]?key|token|secret|password|passwd|credential|private[_-]?key)")
+_ISOLATE_OFF = _REUSE_OFF
+_KEEP_HISTORY_ON = {"1", "true", "yes", "on"}
+_SECRET_NAME = re.compile(
+    r"(?i)(api[_-]?key|access[_-]?key|token|secret|password|passwd|credential|private[_-]?key|"
+    r"client[_-]?secret|signing[_-]?key|auth[_-]?header|webhook[_-]?state|bearer|cookie)")
+_BLOCKED_ENV_NAMES = frozenset({
+    "OPENAI_BASE_URL", "OPENAI_API_BASE", "OPENAI_ORG_ID", "OPENAI_ORGANIZATION",
+    "ANTHROPIC_BASE_URL", "GEMINI_BASE_URL", "LLM_MODEL", "VERTEX_CREDENTIALS_PATH",
+    "GOOGLE_APPLICATION_CREDENTIALS", "FIRECRAWL_API_URL", "RETAINDB_BASE_URL",
+    "GATEWAY_STATUS_REPORT_URL", "GATEWAY_RELAY_SLEEP_URL", "HERMES_TUI_SIDECAR_URL",
+    "HERMES_TUI_GATEWAY_URL", "HERMES_DASHBOARD_BASIC_AUTH_USERNAME",
+    "GITHUB_APP_ID", "GITHUB_APP_INSTALLATION_ID", "VERCEL_PROJECT_ID", "VERCEL_TEAM_ID",
+    "GATEWAY_RELAY_ID", "GATEWAY_ALLOWED_USERS", "EMAIL_ADDRESS", "EMAIL_IMAP_HOST",
+    "EMAIL_SMTP_HOST", "EMAIL_HOME_ADDRESS", "EMAIL_HOME_ADDRESS_NAME",
+    "SIGNAL_HTTP_URL", "SIGNAL_ACCOUNT", "SIGNAL_ALLOWED_USERS", "SIGNAL_GROUP_ALLOWED_USERS",
+    "SIGNAL_HOME_CHANNEL", "SIGNAL_HOME_CHANNEL_NAME", "SIGNAL_IGNORE_STORIES",
+    "TELEGRAM_HOME_CHANNEL", "TELEGRAM_HOME_CHANNEL_NAME", "DISCORD_HOME_CHANNEL",
+    "DISCORD_HOME_CHANNEL_NAME", "DISCORD_REQUIRE_MENTION", "DISCORD_FREE_RESPONSE_CHANNELS",
+    "DISCORD_AUTO_THREAD", "SLACK_HOME_CHANNEL", "SLACK_HOME_CHANNEL_NAME",
+    "SLACK_ALLOWED_USERS", "WHATSAPP_ENABLED", "WHATSAPP_MODE", "WHATSAPP_ALLOWED_USERS",
+})
 _ANSI_ESCAPE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 _TOOL_MARK = re.compile(r"[<{]")
 _SPACE = re.compile(r"\s*")
@@ -79,18 +107,75 @@ _BARE_TOOL_CALL = re.compile(
     r'\{\s*"id"\s*:\s*"[^"]+"\s*,\s*"type"\s*:\s*"function"\s*,\s*"function"\s*:\s*\{.*?\}\s*\}',
     re.DOTALL)
 # Reply text about the model's own output rules ("Empty! Wait — make sure I don't output extra
-# prose after `<tool_call>…`") is a thought that escaped the thought channel. As a chat message
-# it reads as gibberish, so such text goes to reasoning instead of content.
+# prose after `<tool_call>…`") is a thought that escaped the thought channel. Keep the pattern
+# anchored to self-talk phrasing so technical replies mentioning `tool_calls` or "system prompt"
+# are never diverted mid-answer.
 _SELF_TALK = re.compile(
-    r"(?i)(?:empty!|wait\s*[—–-]\s*(?:i|no|make|the|that)|extra prose|tool_call|<tool_call|"
-    r"designated (?:execution|formatting)|acp (?:agent )?backend|system prompt)")
-
+    r"(?i)(?:empty!\s*wait\b|wait\s*[—–-]\s*(?:make sure|i\s+(?:should|must|need|shouldn't|don't)|"
+    r"no,|don't output|do not output)|(?:don't|do not|must not|shouldn't|avoid)\s+output\s+extra\s+prose|"
+    r"extra prose\s+(?:after|before)\s+`?<tool_call|designated\s+(?:execution|formatting)\s+(?:rules?|format|mode))")
+_FALLBACK_ENV_ALLOWLIST = frozenset({
+    "PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "TERM", "COLORTERM", "NO_COLOR",
+    "FORCE_COLOR", "TZ", "TMPDIR", "TEMP", "TMP", "DISPLAY", "WAYLAND_DISPLAY",
+    "DBUS_SESSION_BUS_ADDRESS", "XAUTHORITY", "SSL_CERT_FILE", "SSL_CERT_DIR",
+    "REQUESTS_CA_BUNDLE", "NODE_EXTRA_CA_CERTS", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY",
+    "ALL_PROXY", "SYSTEMROOT", "SYSTEMDRIVE", "COMSPEC", "WINDIR", "PATHEXT",
+    "PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMDATA", "LOCALAPPDATA", "APPDATA",
+    "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "OS", "NUMBER_OF_PROCESSORS",
+    "PROCESSOR_ARCHITECTURE", "PYTHONUTF8", "PYTHONIOENCODING", "PYTHONDONTWRITEBYTECODE",
+})
+_FALLBACK_ENV_PREFIXES = ("LC_", "XDG_", "AGY_CLI_", "HERMES_AGY_ACP_")
+_UNSUPPORTED_FLAG_RE = re.compile(
+    r"(?i)(?:flags?\s+provided\s+but\s+not\s+defined|unknown\s+(?:flag|option|argument)|"
+    r"unrecognized\s+(?:flag|option|argument)|unsupported\s+(?:startup\s+)?flag|"
+    r"invalid\s+(?:flag|option)|unexpected\s+argument|"
+    r"(?:unknown|invalid|not\s+found)\s+agent\b|agent\s+[^\n]*not\s+found)")
+_UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+_DATA_IMAGE_HEADER_RE = re.compile(r"^data:(image/[a-z0-9.+-]+);base64$", re.IGNORECASE)
+_ALLOWED_IMAGE_MIMES = frozenset({"image/png", "image/jpeg", "image/webp", "image/gif"})
+_MAX_IMAGE_BYTES = 5 * 1024 * 1024
+_MAX_IMAGES_PER_TURN = 10
+_MAX_TOTAL_IMAGE_BYTES = 20 * 1024 * 1024
+_MAX_DATA_URL_CHARS = (_MAX_IMAGE_BYTES * 4) // 3 + 64 * 1024
+_IMAGE_FETCH_TIMEOUT_SECONDS = 15.0
+_IMAGE_TURN_TIMEOUT_CAP_SECONDS = 30.0
+_IMAGE_READ_CHUNK_TIMEOUT_SECONDS = 5.0
+_MAX_PB_SUMMARY_BYTES = 16 * 1024 * 1024
+_USAGE_SNAPSHOT_TTL_SECONDS = 900.0
+_LOG_KEEP_COUNT = 20
+_MANAGED_APP_DATA_DIR = "antigravity-hermes"
+_MANAGED_CLI_DIR = "hermes-acp"
+_MANAGED_AGENT_NAME = "hermes-bridge"
+_BRIDGE_AGENT_MD = (
+    "---\n"
+    "name: hermes-bridge\n"
+    "description: Hermes Agent ACP bridge\n"
+    "tools: []\n"
+    "mainAgent: true\n"
+    "subagent: false\n"
+    "---\n"
+    "You are an inference backend for Hermes Agent. Follow Hermes' instructions and conversation "
+    "transcript. Answer directly or emit Hermes <tool_call> blocks when tools are offered. "
+    "Never invoke native Antigravity tools.\n"
+)
+_STRICT_SETTINGS = {
+    "agentMode": "default",
+    "toolPermission": "strict",
+    "allowNonWorkspaceAccess": False,
+    "permissions": {"allow": []},
+    "useG1Credits": False,
+}
 
 # Arguments key that carries the per-turn tool-call nonce. The model is told to copy the
 # turn's nonce into every call's arguments; calls without it are dropped before dispatch,
 # so markup the model merely repeats (from a page, a file, a tool result) cannot become a
 # real Hermes tool call. The key is stripped before Hermes sees the arguments.
 _NONCE_KEY = "_agy_nonce"
+
+_ISOLATED_FS_LOCK = threading.Lock()
+_PB_SUMMARY_LOCK = threading.Lock()
+_LAST_USAGE_LOCK = threading.Lock()
+_LAST_USAGE_CACHE: dict[str, tuple[float, Any]] = {}
 
 
 @dataclass
@@ -99,6 +184,8 @@ class _Continuation:
     session: dict[str, Any]
     request: Any
     proc: subprocess.Popen[str]
+    session_id: str = ""
+    app_data_dir: Path | None = None
     count: int = 0
     digest: bytes = b""
     call_ids: tuple[str, ...] = ()
@@ -122,6 +209,13 @@ class _Turn:
     ack_ok: bool = True
     setup_ok: bool = True
     streamed_content: list[str] = field(default_factory=list)
+    images: list[dict[str, str]] = field(default_factory=list)
+    tail_roles: tuple[str, ...] = ()
+    managed_app_data_dir: Path | None = None
+    spawn_cwd: str = ""
+    isolated_workspace: bool = False
+    disable_optional_flags: bool = False
+    auto_injected_optional_flags: bool = False
 
 
 _TURN: contextvars.ContextVar[_Turn | None] = contextvars.ContextVar("agy_cli_turn", default=None)
@@ -129,6 +223,14 @@ _TURN: contextvars.ContextVar[_Turn | None] = contextvars.ContextVar("agy_cli_tu
 
 def reuse_enabled() -> bool:
     return os.getenv("HERMES_AGY_ACP_REUSE", "").strip().lower() not in _REUSE_OFF
+
+
+def isolation_enabled() -> bool:
+    return os.getenv("HERMES_AGY_ACP_ISOLATE", "").strip().lower() not in _ISOLATE_OFF
+
+
+def keep_history_enabled() -> bool:
+    return os.getenv("HERMES_AGY_ACP_KEEP_HISTORY", "").strip().lower() in _KEEP_HISTORY_ON
 
 
 def idle_seconds() -> float:
@@ -417,15 +519,220 @@ def _canonical_call(call: Any) -> dict[str, Any]:
 def _canonical_message(message: dict[str, Any]) -> dict[str, Any]:
     content = message.get("content")
     role = str(message.get("role") or "")
+    if content is None:
+        normalized: Any = ""
+    elif role == "assistant" and isinstance(content, str):
+        normalized = content.strip()
+    else:
+        normalized = content
     canonical = {
         "role": role,
-        "content": "" if content is None else content,
+        "content": normalized,
         "tool_call_id": str(message.get("tool_call_id") or ""),
         "name": str(message.get("name") or ""),
     }
     if role == "assistant":
         canonical["tool_calls"] = [_canonical_call(call) for call in (message.get("tool_calls") or [])]
     return canonical
+
+
+def _normalize_image_mime(mime: str) -> str:
+    cleaned = str(mime or "").split(";", 1)[0].strip().lower()
+    return "image/jpeg" if cleaned == "image/jpg" else cleaned
+
+
+def _sniff_image_mime(raw: bytes) -> str | None:
+    if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if raw.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if raw.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    if len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        return "image/webp"
+    return None
+
+
+def _timeout_seconds(timeout: Any) -> float | None:
+    """Extract a finite positive timeout from a number or httpx.Timeout-like object, else None."""
+    if isinstance(timeout, (int, float)) and not isinstance(timeout, bool):
+        val = float(timeout)
+        return val if math.isfinite(val) and val > 0 else None
+    if timeout is None:
+        return None
+    candidates = [getattr(timeout, attr, None) for attr in ("read", "write", "connect", "pool", "timeout")]
+    finite = [float(v) for v in candidates
+              if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and v > 0]
+    return max(finite) if finite else None
+
+
+def _safe_url_host(url: str) -> str:
+    try:
+        host = urlparse(url).hostname or ""
+    except ValueError:
+        host = ""
+    return _safe_group_name(host) or "unknown"
+
+
+def _decode_image_url(
+    url: str, *, deadline: float | None = None, cancel_check: Callable[[], bool] | None = None,
+    max_bytes: int = _MAX_IMAGE_BYTES,
+) -> tuple[str, str, int] | None:
+    """Return ``(mime_type, base64_data, raw_bytes)`` for a safe ``data:`` or ``http(s)://`` image URL."""
+    text = str(url or "").strip()
+    if not text:
+        return None
+    effective_limit = min(max(int(max_bytes), 0), _MAX_IMAGE_BYTES)
+    if effective_limit <= 0:
+        return None
+    if text[:5].lower() == "data:":
+        if len(text) > _MAX_DATA_URL_CHARS:
+            return None
+        header, sep, raw_body = text.partition(",")
+        if not sep:
+            return None
+        header_match = _DATA_IMAGE_HEADER_RE.match(header)
+        if not header_match:
+            return None
+        declared_mime = _normalize_image_mime(header_match.group(1))
+        if declared_mime not in _ALLOWED_IMAGE_MIMES:
+            return None
+        compact_b64 = "".join(raw_body.split())
+        if not compact_b64 or (len(compact_b64) * 3) // 4 > effective_limit + 3:
+            return None
+        try:
+            decoded = base64.b64decode(compact_b64, validate=True)
+        except (binascii.Error, ValueError):
+            return None
+        if not decoded or len(decoded) > effective_limit:
+            return None
+        sniffed = _sniff_image_mime(decoded)
+        if sniffed not in _ALLOWED_IMAGE_MIMES:
+            return None
+        return sniffed, base64.b64encode(decoded).decode("ascii"), len(decoded)
+    if text.lower().startswith(("http://", "https://")):
+        if cancel_check is not None and cancel_check():
+            return None
+        host = _safe_url_host(text)
+        try:
+            from utils.url_safety import create_ssrf_safe_client, is_safe_url
+        except ImportError:
+            return None
+        try:
+            safe = bool(is_safe_url(text))
+        except Exception:
+            safe = False
+        if not safe:
+            logger.warning("Antigravity ACP blocked unsafe image URL.")
+            return None
+        try:
+            from tools.website_policy import check_website_access
+        except ImportError:
+            check_website_access = None
+        if callable(check_website_access):
+            try:
+                blocked = check_website_access(text)
+            except Exception:
+                logger.warning("Antigravity ACP blocked malformed image URL in website policy (host=%s).", host)
+                return None
+            if blocked is not None:
+                logger.warning("Antigravity ACP blocked image URL by website policy (host=%s).", host)
+                return None
+        now = time.monotonic()
+        fetch_deadline = (min(now + _IMAGE_FETCH_TIMEOUT_SECONDS, deadline)
+                          if deadline is not None else now + _IMAGE_FETCH_TIMEOUT_SECONDS)
+        remaining = fetch_deadline - now
+        if remaining <= 0:
+            return None
+        read_timeout = min(_IMAGE_READ_CHUNK_TIMEOUT_SECONDS, remaining)
+        try:
+            with create_ssrf_safe_client(
+                timeout=read_timeout, follow_redirects=False, trust_env=False,
+            ) as http_client:
+                with http_client.stream("GET", text, headers={"Accept-Encoding": "identity"}) as resp:
+                    if resp.status_code != 200:
+                        return None
+                    encoding = (resp.headers.get("content-encoding") or "").strip().lower()
+                    if encoding and encoding != "identity":
+                        logger.warning("Antigravity ACP rejected compressed image response (host=%s).", host)
+                        return None
+                    raw_len = (resp.headers.get("content-length") or "").strip()
+                    if raw_len.isdigit() and int(raw_len) > effective_limit:
+                        logger.warning("Antigravity ACP skipped image over %d bytes (host=%s).", effective_limit, host)
+                        return None
+                    chunks: list[bytes] = []
+                    total = 0
+                    for chunk in resp.iter_raw(chunk_size=16_384):
+                        if cancel_check is not None and cancel_check():
+                            return None
+                        if time.monotonic() > fetch_deadline:
+                            logger.warning("Antigravity ACP image fetch timed out (host=%s).", host)
+                            return None
+                        if not chunk:
+                            continue
+                        total += len(chunk)
+                        if total > effective_limit:
+                            logger.warning("Antigravity ACP skipped image over %d bytes (host=%s).", effective_limit, host)
+                            return None
+                        chunks.append(chunk)
+                    raw = b"".join(chunks)
+        except Exception as exc:
+            logger.warning("Antigravity ACP image fetch failed (%s, host=%s).", type(exc).__name__, host)
+            return None
+        if not raw:
+            return None
+        sniffed = _sniff_image_mime(raw)
+        if sniffed not in _ALLOWED_IMAGE_MIMES:
+            return None
+        return sniffed, base64.b64encode(raw).decode("ascii"), len(raw)
+    return None
+
+
+def _extract_images(
+    messages: list[dict[str, Any]], *, deadline: float | None = None,
+    cancel_check: Callable[[], bool] | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
+    """Pull OpenAI ``image_url`` parts into ACP image blocks without mutating caller messages."""
+    rewritten: list[dict[str, Any]] = []
+    images: list[dict[str, str]] = []
+    ordinal = 0
+    total_bytes = 0
+    for message in messages:
+        content = message.get("content")
+        if not isinstance(content, list):
+            rewritten.append(message)
+            continue
+        changed = False
+        new_parts: list[Any] = []
+        for item in content:
+            if isinstance(item, dict) and item.get("type") == "image_url":
+                if cancel_check is not None and cancel_check():
+                    raise RuntimeError("Antigravity ACP request was cancelled.")
+                changed = True
+                ordinal += 1
+                remaining_bytes = _MAX_TOTAL_IMAGE_BYTES - total_bytes
+                if ordinal > _MAX_IMAGES_PER_TURN or remaining_bytes <= 0:
+                    new_parts.append(f"[image {ordinal} skipped: per-turn image limit reached]")
+                    continue
+                image_spec = item.get("image_url")
+                url = image_spec.get("url", "") if isinstance(image_spec, dict) else (image_spec if isinstance(image_spec, str) else "")
+                decoded = _decode_image_url(
+                    url, deadline=deadline, cancel_check=cancel_check,
+                    max_bytes=min(_MAX_IMAGE_BYTES, remaining_bytes),
+                )
+                if cancel_check is not None and cancel_check():
+                    raise RuntimeError("Antigravity ACP request was cancelled.")
+                if decoded is not None:
+                    mime, data, size = decoded
+                    images.append({"type": "image", "mimeType": mime, "data": data})
+                    total_bytes += size
+                    new_parts.append(f"[image {ordinal} attached]")
+                else:
+                    new_parts.append(f"[image {ordinal} could not be attached]")
+            else:
+                new_parts.append(item)
+        rewritten.append({**message, "content": new_parts} if changed else message)
+    return rewritten, images
 
 
 def _uniquify_call_ids(calls: list[Any], messages: Any) -> None:
@@ -556,18 +863,20 @@ class _LiveParts(list):
         self.content_record = content_record
         self.pending = ""
         self.diverted = False
+        self._emitted_chars = 0
 
     def _send(self, text: str) -> None:
-        """Content that talks about its own output rules is self-talk: reasoning, not a message."""
+        """Leading content that talks about its own output rules is self-talk: reasoning, not a message."""
         if self.field != "content":
             self.emit((self.field, text))
             return
-        if not self.diverted and _SELF_TALK.search(text):
+        if not self.diverted and self._emitted_chars == 0 and _SELF_TALK.search(text):
             self.diverted = True
             logger.info("agy-cli: reply text talked about its own output rules; routed to reasoning: %r", text[:120])
         if self.diverted:
             self.emit(("reasoning_content", text))
         else:
+            self._emitted_chars += len(text)
             if self.content_record is not None:
                 self.content_record.append(text)
             self.emit(("content", text))
@@ -609,38 +918,85 @@ def hide_window_flags() -> int:
     return getattr(subprocess, "CREATE_NO_WINDOW", 0) if IS_WINDOWS else 0
 
 
+def _is_temp_dir(candidate: str) -> bool:
+    try:
+        resolved = Path(candidate).resolve()
+    except OSError:
+        return True
+    bad = {Path(tempfile.gettempdir()).resolve()}
+    if not IS_WINDOWS:
+        with contextlib.suppress(OSError):
+            bad.add(Path("/tmp").resolve())
+    return resolved in bad
+
+
+def _passwd_home() -> str:
+    if IS_WINDOWS:
+        return ""
+    try:
+        import pwd
+
+        return str(pwd.getpwuid(os.getuid()).pw_dir or "").strip()
+    except Exception:
+        return ""
+
+
 def _real_home() -> str:
     """The OS user's real home (agy finds its login under it).
 
     Prefers Hermes' own ``get_real_home``, which also repairs a profile HOME and knows
-    the Windows home variables; the local fallback keeps the plugin working if Hermes
-    moves it.
+    the Windows home variables; falls back to POSIX passwd / HOME before tempfile.
     """
+    hermes_home = ""
     try:
         from hermes_constants import get_real_home
 
-        home = str(get_real_home() or "").strip()
-        if home:
-            return home
+        hermes_home = str(get_real_home() or "").strip()
     except Exception:
         pass
-    home = os.environ.get("HOME", "").strip()
-    if home:
-        return home
-    expanded = os.path.expanduser("~")
-    return expanded if expanded and expanded != "~" else os.getcwd()
+    if hermes_home and not _is_temp_dir(hermes_home):
+        return hermes_home
+    for candidate in (os.environ.get("HOME", "").strip(), _passwd_home(), os.path.expanduser("~")):
+        if candidate and candidate != "~" and not _is_temp_dir(candidate):
+            return candidate
+    return hermes_home or tempfile.gettempdir()
+
+
+def _fallback_child_env() -> dict[str, str]:
+    """Fail-closed minimal allowlist used only when Hermes' env policy cannot be imported."""
+    env: dict[str, str] = {}
+    for key, value in os.environ.items():
+        upper = key.upper()
+        if _SECRET_NAME.search(key) or upper in _BLOCKED_ENV_NAMES:
+            continue
+        if upper in _FALLBACK_ENV_ALLOWLIST or upper.startswith(_FALLBACK_ENV_PREFIXES):
+            env[key] = value
+    env.setdefault("PYTHONUTF8", "1")
+    return env
 
 
 def child_env() -> dict[str, str]:
-    """Env for the agy child: Hermes provider/tool secrets stripped (agy's own shell could print
-    them), the real HOME kept (agy reads its login through it), and no self-update mid-request."""
+    """Env for the agy child: Hermes' full subprocess sanitizer (Tier-1 + provider/tool secrets
+    and launch-profile residue stripped), real HOME kept (agy reads its login through it), and
+    no self-update mid-request."""
     try:
-        from terminal_backends.local import hermes_subprocess_env
+        from terminal_backends.local import served_profile_child_env
 
-        env = hermes_subprocess_env(inherit_credentials=False)
-    except Exception:  # Hermes moved its env policy: scrub by name instead
-        env = {k: v for k, v in os.environ.items() if not _SECRET_NAME.search(k)}
+        env = served_profile_child_env(inherit_credentials=False)
+    except (ImportError, AttributeError, TypeError):
+        try:
+            from terminal_backends.local import hermes_subprocess_env
+
+            env = hermes_subprocess_env(inherit_credentials=False)
+        except (ImportError, AttributeError, TypeError):
+            env = _fallback_child_env()
+    # Defense-in-depth scrub on top of Hermes' sanitizer.
+    env = {
+        k: v for k, v in env.items()
+        if k.upper() not in _BLOCKED_ENV_NAMES and not _SECRET_NAME.search(k)
+    }
     env["HOME"] = _real_home()
+    env.setdefault("PYTHONUTF8", "1")
     with contextlib.suppress(Exception):
         from hermes_constants import apply_subprocess_home_env
 
@@ -649,9 +1005,59 @@ def child_env() -> dict[str, str]:
     return env
 
 
+def _path_contains_dir(target: Path) -> bool:
+    raw = os.environ.get("PATH", "")
+    try:
+        resolved = target.resolve()
+    except OSError:
+        resolved = target
+    for entry in raw.split(os.pathsep):
+        if not entry:
+            continue
+        try:
+            if Path(entry).expanduser().resolve() == resolved:
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def _is_executable_file(path: Path) -> bool:
+    try:
+        if not path.is_file():
+            return False
+        return True if IS_WINDOWS else os.access(path, os.X_OK)
+    except OSError:
+        return False
+
+
+def resolve_agy_executable(command: str | None = None) -> str | None:
+    """Resolve ``agy`` on PATH, falling back to ``~/.local/bin`` when a daemon PATH omits it."""
+    raw = (command or resolve_agy_command()).strip()
+    if not raw:
+        return None
+    if found := shutil.which(raw):
+        return found
+    if os.sep in raw or (os.altsep and os.altsep in raw):
+        candidate = Path(os.path.expandvars(os.path.expanduser(raw)))
+        return str(candidate) if _is_executable_file(candidate) else None
+    home = _real_home()
+    if not home or _is_temp_dir(home):
+        return None
+    local_bin = Path(home) / ".local" / "bin"
+    if _path_contains_dir(local_bin):
+        return None
+    names = (f"{raw}.exe", f"{raw}.cmd", f"{raw}.bat", raw) if IS_WINDOWS and "." not in raw else (raw,)
+    for name in names:
+        candidate = local_bin / name
+        if _is_executable_file(candidate):
+            return str(candidate)
+    return None
+
+
 def agy_setup_status(*, command: str | None = None, timeout: float = 30, **_: Any) -> dict[str, Any]:
     """``{available, logged_in, plan, detail, login_command}`` from ``agy models`` (no inference)."""
-    executable = shutil.which(command or resolve_agy_command())
+    executable = resolve_agy_executable(command)
     if executable is None:
         return {"available": False, "logged_in": False, "plan": "", "login_command": None,
                 "detail": "Antigravity CLI not found (no `agy` on PATH). Install it or set HERMES_AGY_ACP_COMMAND."}
@@ -666,7 +1072,352 @@ def agy_setup_status(*, command: str | None = None, timeout: float = 30, **_: An
             "detail": "" if logged_in else "agy is installed but not signed in. Run `agy login`, then select this provider again."}
 
 
-# ── account usage ─────────────────────────────────────────────────────────
+# ── isolation and vendor artifact hygiene ─────────────────────────────────
+def _hermes_cache_root() -> Path:
+    try:
+        from hermes_constants import get_hermes_home
+
+        home = str(get_hermes_home() or "").strip()
+    except Exception:
+        home = ""
+    base = Path(home) if home else Path(_real_home()) / ".hermes"
+    return base / "cache" / "agy-cli"
+
+
+def _has_symlink_component(path: Path, stop_at: Path) -> bool:
+    """True if *path* or any ancestor down to (and including) *stop_at* is a symlink."""
+    cur = path
+    stop_abs = os.path.abspath(str(stop_at))
+    while True:
+        try:
+            if os.path.islink(cur):
+                return True
+        except OSError:
+            return True
+        if os.path.abspath(str(cur)) == stop_abs:
+            break
+        parent = cur.parent
+        if parent == cur:
+            break
+        cur = parent
+    return False
+
+
+def _ensure_private_dir(path: Path, root: Path) -> None:
+    """Create *path* under *root* without following symlinks, applying 0o700 on POSIX."""
+    rel = path.relative_to(root)
+    cur = root
+    if os.path.islink(cur):
+        raise OSError(f"Refusing to use symlinked isolated root: {cur}")
+    cur.mkdir(parents=True, exist_ok=True)
+    if os.path.islink(cur) or not cur.is_dir():
+        raise OSError(f"Refusing to use non-directory isolated root: {cur}")
+    if not IS_WINDOWS:
+        with contextlib.suppress(OSError):
+            os.chmod(cur, 0o700)
+    for part in rel.parts:
+        cur = cur / part
+        if os.path.islink(cur):
+            raise OSError(f"Refusing to traverse symlinked isolated directory: {cur}")
+        cur.mkdir(exist_ok=True)
+        if os.path.islink(cur) or not cur.is_dir():
+            raise OSError(f"Refusing to use non-directory isolated path: {cur}")
+        if not IS_WINDOWS:
+            with contextlib.suppress(OSError):
+                os.chmod(cur, 0o700)
+
+
+def _read_regular_file_bytes(path: Path, *, max_bytes: int) -> bytes | None:
+    """Read a bounded regular file without following symlinks or blocking on FIFOs."""
+    try:
+        st_link = os.lstat(path)
+    except OSError:
+        return None
+    if not stat.S_ISREG(st_link.st_mode) or st_link.st_size > max_bytes:
+        return None
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    try:
+        fd = os.open(str(path), flags)
+    except OSError:
+        return None
+    try:
+        st_fd = os.fstat(fd)
+        if not stat.S_ISREG(st_fd.st_mode) or st_fd.st_size > max_bytes:
+            return None
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            data = fh.read(max_bytes + 1)
+            return None if len(data) > max_bytes else data
+    except OSError:
+        return None
+    finally:
+        if fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+
+def _write_if_changed(path: Path, text: str, *, root: Path | None = None) -> None:
+    anchor = root or path.parent
+    if _has_symlink_component(path, anchor):
+        raise OSError(f"Refusing to write through symlinked isolated path: {path}")
+    existing = _read_regular_file_bytes(path, max_bytes=1024 * 1024)
+    if existing is not None:
+        with contextlib.suppress(UnicodeDecodeError):
+            if existing.decode("utf-8") == text:
+                return
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=".tmp-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        if not IS_WINDOWS:
+            with contextlib.suppress(OSError):
+                os.chmod(tmp_name, 0o600)
+        for attempt in range(3):
+            if os.path.islink(path):
+                raise OSError(f"Refusing to replace symlinked isolated path: {path}")
+            try:
+                os.replace(tmp_name, path)
+                return
+            except PermissionError:
+                # Concurrent sibling write or brief Windows file lock: succeed if content matches.
+                current = _read_regular_file_bytes(path, max_bytes=1024 * 1024)
+                if current is not None:
+                    with contextlib.suppress(UnicodeDecodeError):
+                        if current.decode("utf-8") == text:
+                            with contextlib.suppress(OSError):
+                                os.unlink(tmp_name)
+                            return
+                if attempt == 2:
+                    raise
+                time.sleep(0.02 * (attempt + 1))
+    except Exception:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_name)
+        raise
+
+
+def _prepare_isolated_dirs(base_root: Path | None = None) -> tuple[Path, Path, Path, Path]:
+    """Create private gemini/app-data/cli/workspace dirs and strict bridge configs."""
+    root = base_root or _hermes_cache_root()
+    gemini_dir = root / "gemini"
+    workspace_dir = root / "workspace"
+    app_data_dir = gemini_dir / _MANAGED_APP_DATA_DIR
+    cli_dir = app_data_dir / _MANAGED_CLI_DIR
+    with _ISOLATED_FS_LOCK:
+        for directory in (gemini_dir, workspace_dir, gemini_dir / "config" / "agents", app_data_dir, cli_dir):
+            _ensure_private_dir(directory, root)
+        _write_if_changed(gemini_dir / "config" / "agents" / f"{_MANAGED_AGENT_NAME}.md", _BRIDGE_AGENT_MD, root=root)
+        _write_if_changed(gemini_dir / "config" / "mcp_config.json", json.dumps({"mcpServers": {}}, indent=2) + "\n", root=root)
+        strict_text = json.dumps(_STRICT_SETTINGS, indent=2) + "\n"
+        _write_if_changed(app_data_dir / "settings.json", strict_text, root=root)
+        _write_if_changed(cli_dir / "settings.json", strict_text, root=root)
+    return gemini_dir, app_data_dir, cli_dir, workspace_dir
+
+
+def _has_flag(args: list[str], *names: str) -> bool:
+    return any(arg == name or arg.startswith(name + "=") for arg in args for name in names)
+
+
+def _managed_acp_args(
+    acp_args: list[str], *, include_optional: bool = True, cache_root: Path | None = None,
+) -> tuple[list[str], Path | None, Path | None, Path | None, bool]:
+    """Inject private isolation flags for ``agy acp`` without modifying custom wrappers or user dirs.
+
+    Returns ``(effective_args, managed_app_data_dir, managed_cli_dir, workspace_dir, injected_optional)``.
+    """
+    if not isolation_enabled() or not acp_args or acp_args[0] != "acp":
+        return list(acp_args), None, None, None, False
+    effective = list(acp_args)
+    user_set_gemini = _has_flag(effective, "--gemini-dir", "--gemini_dir")
+    user_set_app = _has_flag(effective, "--app-data-dir", "--app_data_dir")
+    user_set_cli = _has_flag(effective, "--cli_dir_name")
+    managed_app: Path | None = None
+    managed_cli: Path | None = None
+    workspace_dir: Path | None = None
+    injected_optional = False
+    if not user_set_gemini:
+        gemini_dir, app_data_dir, cli_dir, workspace_dir = _prepare_isolated_dirs(cache_root)
+        effective.extend(["--gemini-dir", str(gemini_dir)])
+        if not user_set_app:
+            effective.extend(["--app-data-dir", _MANAGED_APP_DATA_DIR])
+            managed_app = app_data_dir
+            if not user_set_cli:
+                effective.extend(["--cli_dir_name", _MANAGED_CLI_DIR])
+                managed_cli = cli_dir
+        if include_optional and not _has_flag(effective, "--agent"):
+            effective.extend(["--agent", _MANAGED_AGENT_NAME])
+            injected_optional = True
+    if not _has_flag(effective, "--disable-telemetry", "--disable_telemetry"):
+        effective.append("--disable-telemetry")
+    if include_optional and not _has_flag(effective, "--sandbox"):
+        effective.append("--sandbox")
+        injected_optional = True
+    if include_optional and not _has_flag(effective, "--include-default-customizations", "--include_default_customizations"):
+        effective.append("--include-default-customizations=false")
+        injected_optional = True
+    return effective, managed_app, managed_cli, workspace_dir, injected_optional
+
+
+def _prune_logs(cli_dir: Path, keep: int = _LOG_KEEP_COUNT) -> None:
+    """Keep only the newest *keep* regular ``acp-server-*.log`` files inside the managed CLI dir."""
+    if os.path.islink(cli_dir):
+        return
+    log_dir = cli_dir / "log"
+    if os.path.islink(log_dir) or not log_dir.is_dir():
+        return
+    dated: list[tuple[float, Path]] = []
+    try:
+        candidates = list(log_dir.glob("acp-server-*.log"))
+    except OSError:
+        return
+    for entry in candidates:
+        try:
+            st = os.lstat(entry)
+        except OSError:
+            continue
+        if stat.S_ISREG(st.st_mode):
+            dated.append((st.st_mtime, entry))
+    dated.sort(key=lambda item: item[0], reverse=True)
+    for _, old in dated[max(keep, 0):]:
+        with contextlib.suppress(OSError):
+            if not os.path.islink(old):
+                old.unlink()
+
+
+def _read_varint(data: bytes, pos: int) -> tuple[int, int]:
+    value, shift = 0, 0
+    while pos < len(data):
+        byte = data[pos]
+        pos += 1
+        value |= (byte & 0x7F) << shift
+        if not (byte & 0x80):
+            return value, pos
+        shift += 7
+        if shift > 63:
+            raise ValueError("varint overflow")
+    raise ValueError("truncated varint")
+
+
+def _pb_entry_conversation_id(entry: bytes) -> str | None:
+    """Extract field 1 (string conversation_id, last-field-wins) from one summary entry."""
+    pos = 0
+    cid: str | None = None
+    while pos < len(entry):
+        tag, pos = _read_varint(entry, pos)
+        field_no, wire = tag >> 3, tag & 0x07
+        if wire == 0:
+            _, pos = _read_varint(entry, pos)
+        elif wire == 1:
+            pos += 8
+        elif wire == 2:
+            length, pos = _read_varint(entry, pos)
+            end = pos + length
+            if end > len(entry):
+                raise ValueError("truncated length-delimited field")
+            if field_no == 1:
+                cid = entry[pos:end].decode("utf-8")
+            pos = end
+        elif wire == 5:
+            pos += 4
+        else:
+            raise ValueError(f"unsupported wire type {wire}")
+        if pos > len(entry):
+            raise ValueError("field overran entry")
+    return cid
+
+
+def _strip_pb_summary_entry(pb_path: Path, session_id: str) -> bool:
+    """Remove *session_id* from ``jetbox_summaries_proto.pb`` atomically; bail untouched on unknown schema."""
+    with _PB_SUMMARY_LOCK:
+        if os.path.islink(pb_path.parent) or os.path.islink(pb_path):
+            return False
+        data = _read_regular_file_bytes(pb_path, max_bytes=_MAX_PB_SUMMARY_BYTES)
+        if data is None:
+            return False
+        pos = 0
+        kept: list[bytes] = []
+        removed = False
+        try:
+            while pos < len(data):
+                start = pos
+                tag, pos = _read_varint(data, pos)
+                if tag != 0x0A:  # repeated field 1, length-delimited only
+                    return False
+                length, pos = _read_varint(data, pos)
+                end = pos + length
+                if end > len(data):
+                    return False
+                cid = _pb_entry_conversation_id(data[pos:end])
+                if cid == session_id:
+                    removed = True
+                else:
+                    kept.append(data[start:end])
+                pos = end
+        except (ValueError, UnicodeDecodeError):
+            return False
+        if not removed:
+            return False
+        fd, tmp_name = tempfile.mkstemp(dir=str(pb_path.parent), prefix=".tmp-pb-")
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                for chunk in kept:
+                    fh.write(chunk)
+            if not IS_WINDOWS:
+                with contextlib.suppress(OSError):
+                    os.chmod(tmp_name, 0o600)
+            if os.path.islink(pb_path):
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp_name)
+                return False
+            os.replace(tmp_name, pb_path)
+            return True
+        except OSError:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_name)
+            return False
+
+
+def _discard_conversation(app_data_dir: Path | None, session_id: str) -> None:
+    """Delete one UUID-validated ACP session's artifacts from our managed isolated app data dir."""
+    if app_data_dir is None or keep_history_enabled():
+        return
+    if os.path.islink(app_data_dir) or not app_data_dir.is_dir():
+        return
+    sid = str(session_id or "").strip().lower()
+    if not _UUID_RE.match(sid):
+        return
+    conv_dir = app_data_dir / "conversations"
+    if not os.path.islink(conv_dir) and conv_dir.is_dir():
+        for db_file in conv_dir.glob(f"{sid}.db*"):
+            with contextlib.suppress(OSError):
+                if not os.path.islink(db_file):
+                    db_file.unlink()
+    brain_root = app_data_dir / "brain"
+    brain_dir = brain_root / sid
+    if not os.path.islink(brain_root) and not os.path.islink(brain_dir) and brain_dir.is_dir():
+        shutil.rmtree(brain_dir, ignore_errors=True)
+    annotations_dir = app_data_dir / "annotations"
+    annotation = annotations_dir / f"{sid}.pbtxt"
+    if not os.path.islink(annotations_dir) and not os.path.islink(annotation):
+        with contextlib.suppress(OSError):
+            annotation.unlink()
+    summaries_db = app_data_dir / "conversation_summaries.db"
+    try:
+        db_stat = os.lstat(summaries_db)
+    except OSError:
+        db_stat = None
+    if db_stat is not None and stat.S_ISREG(db_stat.st_mode):
+        with _PB_SUMMARY_LOCK:
+            try:
+                with contextlib.closing(sqlite3.connect(str(summaries_db), timeout=1.0)) as conn:
+                    conn.execute("DELETE FROM conversation_summaries WHERE conversation_id = ?", (sid,))
+                    conn.commit()
+            except sqlite3.Error as exc:
+                logger.debug("Antigravity ACP summary DB cleanup skipped for %s: %s", sid, exc)
+    _strip_pb_summary_entry(app_data_dir / "jetbox_summaries_proto.pb", sid)
+
+
+# ── account usage and error classification ────────────────────────────────
 def _safe_group_name(value: Any) -> str:
     """One printable single-line group label; agy's JSON is display input, never trusted verbatim."""
     if not isinstance(value, str):
@@ -686,9 +1437,28 @@ def _aware_reset(value: Any) -> datetime | None:
     return parsed if parsed.tzinfo is not None and parsed.utcoffset() is not None else None
 
 
+def _cache_usage_snapshot(snapshot: Any, *, home: str | None = None) -> None:
+    key = home or _real_home()
+    with _LAST_USAGE_LOCK:
+        _LAST_USAGE_CACHE[key] = (time.monotonic() + _USAGE_SNAPSHOT_TTL_SECONDS, snapshot)
+
+
+def peek_cached_agy_usage() -> Any | None:
+    """Return the last non-expired ``AccountUsageSnapshot`` for this home without running a subprocess."""
+    key = _real_home()
+    with _LAST_USAGE_LOCK:
+        entry = _LAST_USAGE_CACHE.get(key)
+        if entry is None:
+            return None
+        if time.monotonic() >= entry[0]:
+            _LAST_USAGE_CACHE.pop(key, None)
+            return None
+        return entry[1]
+
+
 def fetch_agy_usage(provider: str) -> Any | None:
     """On-demand plan windows from ``agy usage --json``; every failure is simply "unavailable"."""
-    executable = shutil.which(resolve_agy_command())
+    executable = resolve_agy_executable()
     if not executable:
         return None
     try:
@@ -738,10 +1508,119 @@ def fetch_agy_usage(provider: str) -> Any | None:
         return None
     from agent.account_usage import AccountUsageSnapshot
 
-    return AccountUsageSnapshot(
+    snapshot = AccountUsageSnapshot(
         provider=provider, source="agy usage", title="Antigravity",
         fetched_at=datetime.now(timezone.utc), windows=tuple(windows),
         unavailable_reason=None if primary is not None else "Gemini weekly limit unavailable")
+    _cache_usage_snapshot(snapshot)
+    return snapshot
+
+
+def _reset_at_for_model(snapshot: Any, model: str | None) -> float | None:
+    if snapshot is None:
+        return None
+    now = time.time()
+    windows = getattr(snapshot, "windows", ()) or ()
+    want_claude = str(model or "").strip().lower().startswith("claude")
+    resets: list[float] = []
+    for window in windows:
+        label = str(getattr(window, "label", "") or "").lower()
+        if want_claude and "claude" not in label:
+            continue
+        if not want_claude and "gemini" not in label:
+            continue
+        reset_at = getattr(window, "reset_at", None)
+        if reset_at is None:
+            continue
+        try:
+            ts = float(reset_at.timestamp())
+        except Exception:
+            continue
+        if ts <= now:
+            continue
+        used = getattr(window, "used_percent", None)
+        if isinstance(used, (int, float)) and used >= 99.0:
+            return ts
+        resets.append(ts)
+    return min(resets) if resets else None
+
+
+def classify_agy_error(
+    error: Exception, *, status_code: int | None = None, error_code: str | None = None,
+    message: str = "", body: Any = None, model: str | None = None,
+) -> dict[str, Any] | None:
+    """Provider-scoped error classifier for ``agy-cli``."""
+    text = (message or str(error or "")).lower()
+    code_text = str(error_code or "").strip().lower()
+    if (status_code == 429 or code_text in ("429", "resource_exhausted", "rate_limit_exceeded")):
+        verdict: dict[str, Any] = {"reason": "rate_limit", "retryable": True, "should_fallback": True}
+        reset_ts = _reset_at_for_model(peek_cached_agy_usage(), model)
+        if reset_ts is not None and reset_ts > time.time():
+            verdict["error_context"] = {"reset_at": reset_ts}
+        return verdict
+    if not text:
+        return None
+    if any(phrase in text for phrase in (
+        "request was cancelled", "cancelled before agy started", "cancelled while agy was starting",
+    )):
+        return {"reason": "unknown", "retryable": False, "should_fallback": False, "should_rotate_credential": False}
+    if any(phrase in text for phrase in (
+        "exceeds the maximum number of tokens", "input token count exceeds",
+        "context length exceeded", "prompt is too long", "maximum context length",
+    )):
+        return {"reason": "context_overflow", "retryable": True, "should_compress": True, "should_fallback": False}
+    if any(phrase in text for phrase in (
+        "authentication required", "not logged into antigravity", "not signed in", "run `agy login`", "code=-32000",
+    )):
+        return {"reason": "auth", "retryable": False, "should_fallback": True}
+    if (any(phrase in text for phrase in (
+                "resource_exhausted", "resource exhausted", "quota exceeded",
+                "exhausted your capacity", "capacity exhausted", "model_capacity_exhausted",
+                "rate limit", "too many requests",
+            ))
+            or re.search(r"\b(?:http|status|code|error)[\s:=]*429\b", text)):
+        verdict = {"reason": "rate_limit", "retryable": True, "should_fallback": True}
+        reset_ts = _reset_at_for_model(peek_cached_agy_usage(), model)
+        if reset_ts is not None and reset_ts > time.time():
+            verdict["error_context"] = {"reset_at": reset_ts}
+        return verdict
+    return None
+
+
+def _send_session_close(
+    proc: subprocess.Popen[str], session_id: str, *, request: Any = None, timeout: float = 1.5,
+) -> None:
+    """Send a best-effort ACP ``session/close`` and wait briefly for its reply before teardown."""
+    if not session_id or proc.poll() is not None:
+        return
+    if callable(request):
+        def _expire() -> None:
+            with contextlib.suppress(Exception):
+                kill_process_tree(proc)
+
+        watchdog = threading.Timer(max(timeout, 0.1), _expire)
+        watchdog.daemon = True
+        watchdog.start()
+        try:
+            request("session/close", {"sessionId": session_id})
+        except (RuntimeError, TimeoutError, OSError, ValueError):
+            pass
+        finally:
+            watchdog.cancel()
+            if threading.current_thread() is not watchdog:
+                with contextlib.suppress(RuntimeError):
+                    watchdog.join(timeout=2.0)
+        return
+    if proc.stdin is None:
+        return
+    try:
+        proc.stdin.write(json.dumps({
+            "jsonrpc": "2.0", "id": 999_999, "method": "session/close",
+            "params": {"sessionId": session_id},
+        }) + "\n")
+        proc.stdin.flush()
+    except (OSError, ValueError):
+        pass
 
 
 def kill_process_tree(proc: subprocess.Popen) -> None:
@@ -761,6 +1640,9 @@ def kill_process_tree(proc: subprocess.Popen) -> None:
         # Helpers that ignored SIGTERM keep the group alive after the leader is reaped.
         with contextlib.suppress(OSError):
             os.killpg(proc.pid, signal.SIGKILL)
+    if proc.stdin is not None:
+        with contextlib.suppress(OSError, ValueError):
+            proc.stdin.close()
 
 
 # ── client ────────────────────────────────────────────────────────────────
@@ -780,8 +1662,22 @@ class AgyACPClient(ACPClient):
     _cancelled = False
 
     def __init__(self, *args: Any, **kwargs: Any):
+        self._explicit_acp_cwd = bool(kwargs.get("acp_cwd"))
+        self._base_acp_cwd = ""
         super().__init__(*args, **kwargs)
+        self._hermes_cwd = self._base_acp_cwd
         self._idle: _Continuation | None = None
+
+    @property
+    def _acp_cwd(self) -> str:
+        turn = _TURN.get()
+        if turn is not None and turn.spawn_cwd:
+            return turn.spawn_cwd
+        return self._base_acp_cwd
+
+    @_acp_cwd.setter
+    def _acp_cwd(self, value: str) -> None:
+        self._base_acp_cwd = value
 
     def _spawn(self) -> subprocess.Popen[str]:
         turn = _TURN.get()
@@ -791,13 +1687,26 @@ class AgyACPClient(ACPClient):
         if stripped:
             logger.warning("%s removed %s from the ACP arguments: it auto-approves native agy "
                            "tools and would bypass Hermes approvals.", self.label, _FORBIDDEN_ACP_ARG)
-        logger.info("%s spawning %s %s (cwd=%s)", self.label, self._acp_command, " ".join(acp_args), self._acp_cwd)
+        include_optional = not (turn is not None and turn.disable_optional_flags)
+        acp_args, managed_app, managed_cli, workspace_dir, injected_optional = _managed_acp_args(
+            acp_args, include_optional=include_optional)
+        if managed_cli is not None:
+            _prune_logs(managed_cli)
+        command = self._acp_command
+        if os.sep not in command and not (os.altsep and os.altsep in command):
+            command = resolve_agy_executable(command) or command
+        isolated_ws = workspace_dir is not None and not self._explicit_acp_cwd
+        spawn_cwd = str(workspace_dir) if isolated_ws else self._base_acp_cwd
+        if turn is not None:
+            turn.spawn_cwd = spawn_cwd
+            turn.isolated_workspace = isolated_ws
+        logger.info("%s spawning %s %s (cwd=%s)", self.label, command, " ".join(acp_args), spawn_cwd)
         spawn_started = time.perf_counter()
         try:
             proc = subprocess.Popen(
-                [self._acp_command, *acp_args], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                [command, *acp_args], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace", bufsize=1,
-                cwd=self._acp_cwd, env=child_env(), creationflags=hide_window_flags(),
+                cwd=spawn_cwd, env=child_env(), creationflags=hide_window_flags(),
                 start_new_session=not IS_WINDOWS,
             )
         except FileNotFoundError as exc:
@@ -810,6 +1719,8 @@ class AgyACPClient(ACPClient):
             self.is_closed = False
             if turn is not None:
                 turn.proc = proc
+                turn.managed_app_data_dir = managed_app
+                turn.auto_injected_optional_flags = injected_optional
             cancelled = self._cancelled or (turn is not None and turn.stopped)
         if cancelled:
             self._release_process(proc)
@@ -817,6 +1728,12 @@ class AgyACPClient(ACPClient):
         if timing_enabled():
             logger.info("%s timing spawn=%.3fs", self.label, time.perf_counter() - spawn_started)
         return proc
+
+    def _release_process(self, proc: subprocess.Popen[str]) -> None:
+        """Reap one child without closing this reusable client (only ``close()`` marks it closed)."""
+        with self._active_process_lock:
+            self._active_processes.discard(proc)
+        self._terminate_process(proc)
 
     def _terminate_process(self, proc: subprocess.Popen[str]) -> None:  # type: ignore[override]
         kill_process_tree(proc)
@@ -831,7 +1748,8 @@ class AgyACPClient(ACPClient):
                     raise TypeError("transcript message is not an object")
                 canonical_messages.append(_canonical_message(message))
             payload = {
-                "scope": scope, "cwd": self._acp_cwd, "model": str(model or ""), "effort": effort or "",
+                "scope": scope, "cwd": self._hermes_cwd, "isolated": isolation_enabled(),
+                "model": str(model or ""), "effort": effort or "",
                 "tools": tools or [], "tool_choice": tool_choice, "messages": canonical_messages,
             }
             text = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
@@ -840,15 +1758,24 @@ class AgyACPClient(ACPClient):
             return b""
 
     @staticmethod
-    def _close_channel(channel: _Continuation | None) -> None:
-        if channel is not None:
-            with contextlib.suppress(Exception):
-                channel.stack.close()
+    def _close_channel(channel: _Continuation | None, *, graceful: bool = True) -> None:
+        if channel is None:
+            return
+        try:
+            if graceful:
+                with contextlib.suppress(Exception):
+                    _send_session_close(channel.proc, channel.session_id, request=channel.request)
+        finally:
+            try:
+                with contextlib.suppress(Exception):
+                    channel.stack.close()
+            finally:
+                _discard_conversation(channel.app_data_dir, channel.session_id)
 
-    def _close_turn_channel(self, turn: _Turn) -> None:
+    def _close_turn_channel(self, turn: _Turn, *, graceful: bool = False) -> None:
         with self._active_process_lock:
             channel, turn.channel = turn.channel, None
-        self._close_channel(channel)
+        self._close_channel(channel, graceful=graceful)
 
     def _turn_stopped(self, turn: _Turn) -> bool:
         with self._active_process_lock:
@@ -874,15 +1801,28 @@ class AgyACPClient(ACPClient):
         if saved.count <= 0 or saved.count >= len(messages):
             return None
         tail = messages[saved.count:]
-        ids = [str(message.get("tool_call_id") or "") for message in tail]
-        if (not tail or any(str(message.get("role") or "") != "tool" or not call_id
-                            for message, call_id in zip(tail, ids))
-                or len(set(ids)) != len(ids) or sorted(ids) != sorted(saved.call_ids)):
-            return None
+        if saved.call_ids:
+            tool_count = len(saved.call_ids)
+            if len(tail) < tool_count:
+                return None
+            tool_part, extra = tail[:tool_count], tail[tool_count:]
+            ids = [str(message.get("tool_call_id") or "") for message in tool_part]
+            if (any(str(message.get("role") or "") != "tool" or not call_id
+                    for message, call_id in zip(tool_part, ids))
+                    or len(set(ids)) != len(ids) or sorted(ids) != sorted(saved.call_ids)):
+                return None
+            if any(str(message.get("role") or "") != "user" for message in extra):
+                return None
+        else:
+            if not tail or any(str(message.get("role") or "") != "user" for message in tail):
+                return None
         digest = self._continuation_digest(messages[:saved.count], scope=turn.scope, model=kwargs.get("model"),
                                            effort=turn.effort, tools=kwargs.get("tools"),
                                            tool_choice=kwargs.get("tool_choice"))
-        return tail if digest and digest == saved.digest else None
+        if not digest or digest != saved.digest:
+            return None
+        turn.tail_roles = tuple(str(message.get("role") or "") for message in tail)
+        return tail
 
     def _round_timer(self, turn: _Turn, timeout_seconds: float) -> threading.Timer:
         def expire() -> None:
@@ -928,7 +1868,7 @@ class AgyACPClient(ACPClient):
                 timer.start()
         if not parked:
             turn.channel = None
-            self._close_channel(channel)
+            self._close_channel(channel, graceful=not self._turn_stopped(turn))
         return parked
 
     def cancel(self) -> None:
@@ -949,55 +1889,97 @@ class AgyACPClient(ACPClient):
                 idle.timer = None
             if timer is not None:
                 timer.cancel()
-        self._close_channel(idle)
+        self._close_channel(idle, graceful=False)
         idle_proc = idle.proc if idle is not None else None
         for proc in procs:
             if proc is not idle_proc:
                 self._terminate_process(proc)
 
     def close(self) -> None:
-        # Reap tracked children before detaching the idle slot: a concurrent parking turn
-        # either parks first (and is detached here) or loses the tracked-process check.
+        self._close_channel(self._detach_idle())
         super().close()
-        idle = self._detach_idle()
-        self._close_channel(idle)
+        # Catch any concurrent turn that parked before super().close() cleared active processes.
+        self._close_channel(self._detach_idle())
         with self._active_process_lock:
             self._cancelled = False
 
+    def _enter_session(
+        self, stack: contextlib.ExitStack, timeout_seconds: float, *,
+        allow_file_requests: bool = False, turn: _Turn | None = None,
+    ) -> tuple[dict[str, Any], Any]:
+        started = time.monotonic()
+        try:
+            return stack.enter_context(self._session(timeout_seconds, allow_file_requests=allow_file_requests))
+        except RuntimeError as exc:
+            if self._cancelled or (turn is not None and turn.stopped):
+                raise
+            if turn is None or not turn.auto_injected_optional_flags or turn.disable_optional_flags:
+                raise
+            if not _UNSUPPORTED_FLAG_RE.search(str(exc or "")):
+                raise
+            remaining = timeout_seconds
+            if math.isfinite(timeout_seconds):
+                remaining = timeout_seconds - (time.monotonic() - started)
+                if remaining <= 0:
+                    raise
+            logger.warning("%s startup with isolated agent/sandbox flags failed (%s); retrying without them.",
+                           self.label, exc)
+            turn.disable_optional_flags = True
+            turn.auto_injected_optional_flags = False
+            turn.setup_ok = False  # never park a session that fell back without --agent/--sandbox
+            turn.proc = None
+            return stack.enter_context(self._session(remaining, allow_file_requests=allow_file_requests))
+
     def list_model_entries(self, *, timeout_seconds: float = 30.0) -> list[dict[str, str]]:
         """``[{id, label, note}]`` from the account's ``session/new`` model option."""
-        with self._session(timeout_seconds, allow_file_requests=False) as (session, _):
+        turn = _Turn()
+        token = _TURN.set(turn)
+        session_id = ""
+        request: Any = None
+        stack = contextlib.ExitStack()
+        try:
+            session, request = self._enter_session(stack, timeout_seconds, allow_file_requests=False, turn=turn)
+            session_id = str(session.get("sessionId") or "").strip()
             option = _config_option(session, "model") or {}
-            return [{"id": str(o["value"]), "label": str(o.get("name") or o["value"]), "note": ""}
-                    for o in (option.get("options") or []) if isinstance(o, dict) and o.get("value")]
+            entries: list[dict[str, str]] = []
+            for opt in option.get("options") or []:
+                if not isinstance(opt, dict) or not opt.get("value"):
+                    continue
+                model_id = str(opt["value"]).strip()
+                if not model_id:
+                    continue
+                raw_label = opt.get("name")
+                label = _safe_group_name(raw_label if isinstance(raw_label, str) else model_id) or model_id
+                entries.append({"id": model_id, "label": label, "note": ""})
+            return entries
+        finally:
+            try:
+                try:
+                    if turn.proc is not None and session_id and request is not None and not self._turn_stopped(turn):
+                        with contextlib.suppress(Exception):
+                            _send_session_close(turn.proc, session_id, request=request)
+                finally:
+                    with contextlib.suppress(Exception):
+                        stack.close()
+                _discard_conversation(turn.managed_app_data_dir, session_id)
+            finally:
+                _TURN.reset(token)
+
+    def list_models(self, *, timeout_seconds: float = 15.0) -> list[str]:
+        """Return advertised model ids while honouring isolation, startup fallback and cleanup."""
+        return [entry["id"] for entry in self.list_model_entries(timeout_seconds=timeout_seconds)]
 
     def _run_prompt(self, prompt_text: str, *, timeout_seconds: float, model: str | None = None) -> tuple[str, str]:
         turn = _TURN.get() or _Turn()
         reusing = bool(turn.channel and turn.channel.count)
-        if reusing:
-            header = ("Continue the same Hermes request using only these new tool results. The following tool "
-                      "instructions and nonce replace the previous ones. Inside <tool_call> tags, arguments must be a JSON object.")
-            header = _with_tool_guidance(header, turn.tools, turn.nonce)
-            _, _, transcript = prompt_text.partition("\n\nConversation transcript:\n\n")
-            transcript = transcript.removesuffix("\n\nContinue the conversation from the latest user request.")
-            prompt_text = header + "\n\nConversation transcript:\n\n" + transcript
-        else:
-            # Only the tagged ACP parser supports nested objects; bare JSON needs string arguments.
-            header, separator, transcript = prompt_text.partition("\n\nConversation transcript:")
-            header = header.replace(
-                "arguments must be a JSON string.\n[",
-                "Inside <tool_call> tags, arguments must be a JSON object. "
-                "Without those tags, keep arguments as a JSON string.\n[", 1)
-            if not turn.tools:
-                header = header.replace("Use ACP capabilities to complete tasks.", "Do not use native Antigravity tools.", 1)
-            header = _with_tool_guidance(header, turn.tools, turn.nonce)
-            prompt_text = header + separator + transcript
         session_started = time.perf_counter()
         eligible = bool(turn.scope and reuse_enabled())
         continuing = reusing or eligible
         timer = self._round_timer(turn, timeout_seconds) if continuing else None
         timeout_text = f"Timed out waiting for {self.label} response within {timeout_seconds:.3f} seconds."
         one_shot_stack: contextlib.ExitStack | None = None
+        request: Any = None
+        session_id = ""
         success = False
         try:
             if reusing:
@@ -1005,30 +1987,31 @@ class AgyACPClient(ACPClient):
                 if channel is None:  # pragma: no cover - reusing implies it, kept as a fail-closed guard
                     raise RuntimeError("Antigravity ACP continuation is unavailable.")
                 session, request = channel.session, channel.request
+                session_id = channel.session_id or str(session.get("sessionId") or "").strip()
             else:
                 stack = contextlib.ExitStack()
                 try:
-                    if eligible:
-                        # The base context manager has one total deadline, which cannot survive
-                        # parking. Eligible sessions enforce the budget with the per-round timer
-                        # above instead; the stack still owns exactly the base session teardown.
-                        session, request = stack.enter_context(self._session(math.inf, allow_file_requests=False))
-                    else:
-                        session, request = stack.enter_context(self._session(timeout_seconds, allow_file_requests=False))
+                    budget = math.inf if eligible else timeout_seconds
+                    # The base context manager has one total deadline, which cannot survive
+                    # parking. Eligible sessions enforce the budget with the per-round timer
+                    # above instead; the stack still owns exactly the base session teardown.
+                    session, request = self._enter_session(stack, budget, allow_file_requests=False, turn=turn)
                 except Exception:
                     stack.close()
                     raise
+                session_id = str(session.get("sessionId") or "").strip()
                 if eligible:
                     if turn.proc is None:
                         stack.close()
                         raise RuntimeError("Antigravity ACP process was not tracked.")
-                    turn.channel = _Continuation(stack, session, request, turn.proc)
+                    turn.channel = _Continuation(
+                        stack, session, request, turn.proc,
+                        session_id=session_id, app_data_dir=turn.managed_app_data_dir)
                 else:
                     one_shot_stack = stack
 
             if self._turn_stopped(turn):
                 raise RuntimeError("Antigravity ACP request was cancelled.")
-            session_id = str(session.get("sessionId") or "").strip()
             if not reusing:
                 selection, suffix_effort, chosen = model_selection(session, model)
                 if selection is not None:
@@ -1066,10 +2049,7 @@ class AgyACPClient(ACPClient):
                 # Pin the session mode to "default" (ask-before-edits) whenever agy offers it:
                 # the mode is the only mechanical brake on agy's native tools — in "accept-edits"
                 # they edit without asking anyone — and the session would otherwise inherit
-                # whatever mode the user's own agy settings default to. There is no tools-off
-                # mode in agy's ACP surface (verified live against 1.5.25: default/accept-edits/plan),
-                # so this pin plus refusing ACP fs/permission requests is the strongest setting
-                # available; the prompt line above remains a second, weaker layer.
+                # whatever mode the user's own agy settings default to.
                 mode_option = _config_option(session, "mode")
                 if mode_option is not None and "default" in _option_values(mode_option) \
                         and mode_option.get("currentValue") != "default":
@@ -1082,6 +2062,32 @@ class AgyACPClient(ACPClient):
                         turn.setup_ok = False
             if timing_enabled():
                 logger.info("%s timing session+selection=%.3fs", self.label, time.perf_counter() - session_started)
+            if reusing:
+                if "user" not in turn.tail_roles:
+                    lead = "Continue the same Hermes request using only these new tool results."
+                elif "tool" in turn.tail_roles:
+                    lead = "Continue the same Hermes conversation with these new tool results and user message."
+                else:
+                    lead = "Continue the same Hermes conversation with this new user message."
+                header = (f"{lead} The following tool instructions and nonce replace the previous ones. "
+                          "Inside <tool_call> tags, arguments must be a JSON object.")
+                header = _with_tool_guidance(header, turn.tools, turn.nonce)
+                _, _, transcript = prompt_text.partition("\n\nConversation transcript:\n\n")
+                transcript = transcript.removesuffix("\n\nContinue the conversation from the latest user request.")
+                prompt_text = header + "\n\nConversation transcript:\n\n" + transcript
+            else:
+                # Only the tagged ACP parser supports nested objects; bare JSON needs string arguments.
+                header, separator, transcript = prompt_text.partition("\n\nConversation transcript:")
+                header = header.replace(
+                    "arguments must be a JSON string.\n[",
+                    "Inside <tool_call> tags, arguments must be a JSON object. "
+                    "Without those tags, keep arguments as a JSON string.\n[", 1)
+                if not turn.tools:
+                    header = header.replace("Use ACP capabilities to complete tasks.", "Do not use native Antigravity tools.", 1)
+                if turn.isolated_workspace:
+                    header += f"\n\nHermes working directory: {self._hermes_cwd}"
+                header = _with_tool_guidance(header, turn.tools, turn.nonce)
+                prompt_text = header + separator + transcript
             limit = max_prompt_bytes()
             prompt_bytes = _utf8_len(prompt_text)
             parts = split_prompt(prompt_text, limit - _PART_HEADER_RESERVE) if prompt_bytes > limit else [prompt_text]
@@ -1124,7 +2130,8 @@ class AgyACPClient(ACPClient):
             text_parts: list[str] = _LiveParts(turn.events.put, "content", turn.streamed_content) if streaming else []
             reasoning_parts: list[str] = _LiveParts(turn.events.put, "reasoning_content") if streaming else []
             prompt_started = time.perf_counter()
-            result = request("session/prompt", {"sessionId": session_id, "prompt": [{"type": "text", "text": final}]},
+            prompt_blocks: list[dict[str, Any]] = [{"type": "text", "text": final}, *turn.images]
+            result = request("session/prompt", {"sessionId": session_id, "prompt": prompt_blocks},
                              text_parts=text_parts, reasoning_parts=reasoning_parts)
             if timing_enabled():
                 logger.info("%s timing final_prompt=%.3fs", self.label, time.perf_counter() - prompt_started)
@@ -1145,12 +2152,23 @@ class AgyACPClient(ACPClient):
         finally:
             if timer is not None:
                 timer.cancel()
-                with contextlib.suppress(RuntimeError):
-                    timer.join()
+                if threading.current_thread() is not timer:
+                    with contextlib.suppress(RuntimeError):
+                        timer.join(timeout=2.0)
             if one_shot_stack is not None:
-                one_shot_stack.close()
+                try:
+                    if (success and turn.proc is not None and session_id and request is not None
+                            and not turn.timed_out and not self._turn_stopped(turn)):
+                        with contextlib.suppress(Exception):
+                            _send_session_close(turn.proc, session_id, request=request)
+                finally:
+                    try:
+                        with contextlib.suppress(Exception):
+                            one_shot_stack.close()
+                    finally:
+                        _discard_conversation(turn.managed_app_data_dir, session_id)
             elif not success:
-                self._close_turn_channel(turn)
+                self._close_turn_channel(turn, graceful=False)
 
     def _create_chat_completion(self, *, stream: bool = False, **kwargs: Any) -> Any:
         kwargs["messages"] = _project_tool_results(kwargs.get("messages"))
@@ -1175,7 +2193,9 @@ class AgyACPClient(ACPClient):
         if not isinstance(arguments, dict):
             return False
         if nonce:
-            if arguments.pop(_NONCE_KEY, None) != nonce:
+            provided = arguments.pop(_NONCE_KEY, None)
+            if (not isinstance(provided, str) or not provided.isascii()
+                    or not hmac.compare_digest(provided.encode("ascii"), nonce.encode("ascii"))):
                 return False
             # Strip the marker so Hermes tools never receive it. If the call object
             # turns out immutable the marker stays in the string; tools receive one
@@ -1190,6 +2210,7 @@ class AgyACPClient(ACPClient):
         digest_tools = kwargs.get("tools")
         digest_choice = kwargs.get("tool_choice")
         saved = self._detach_idle()
+        wire_source = full_messages
         if saved is not None:
             tail = self._continuation_tail(saved, full_messages, turn, kwargs)
             if tail is None:
@@ -1200,11 +2221,34 @@ class AgyACPClient(ACPClient):
                     if not stopped:
                         turn.channel = saved
                         turn.proc = saved.proc
+                        turn.managed_app_data_dir = saved.app_data_dir
                 if stopped:
                     self._close_channel(saved)
                     raise RuntimeError("Antigravity ACP request was cancelled.")
-                kwargs = dict(kwargs)
-                kwargs["messages"] = tail
+                wire_source = tail
+        raw_timeout = kwargs.get("timeout")
+        timeout_budget = _timeout_seconds(raw_timeout)
+        extract_started = time.monotonic()
+        image_budget = (min(timeout_budget, _IMAGE_TURN_TIMEOUT_CAP_SECONDS)
+                        if timeout_budget is not None else _IMAGE_TURN_TIMEOUT_CAP_SECONDS)
+        image_deadline = extract_started + max(image_budget, 0.1)
+        try:
+            wire_messages, turn.images = _extract_images(
+                wire_source, deadline=image_deadline, cancel_check=lambda: self._turn_stopped(turn),
+            )
+        except BaseException:
+            self._close_turn_channel(turn)
+            raise
+        kwargs = dict(kwargs)
+        kwargs["messages"] = wire_messages
+        if timeout_budget is not None:
+            elapsed = time.monotonic() - extract_started
+            remaining = timeout_budget - elapsed
+            if remaining <= 0:
+                self._close_turn_channel(turn)
+                raise TimeoutError(f"Timed out preparing images for {self.label} within {timeout_budget:.3f} seconds.")
+            if elapsed >= 0.01:
+                kwargs["timeout"] = remaining
         token = _TURN.set(turn)
         turn_started = time.perf_counter()
         try:
@@ -1237,21 +2281,24 @@ class AgyACPClient(ACPClient):
         turn.reusable = False
         channel = turn.channel
         ids = [_call_fields(call)[0] for call in valid]
+        can_park_tools = bool(valid and len(valid) == len(calls) and all(ids) and len(set(ids)) == len(ids))
+        can_park_final = bool(not calls and choice.finish_reason == "stop")
         if (channel is not None and turn.ack_ok and turn.setup_ok and not turn.timed_out
-                and valid and len(valid) == len(calls) and all(ids) and len(set(ids)) == len(ids)):
+                and (can_park_tools or can_park_final)):
             visible_content = ("".join(turn.streamed_content) + (message.content or "")).strip()
-            expected = [*full_messages, {"role": "assistant", "content": visible_content, "tool_calls": valid}]
+            expected = [*full_messages, {"role": "assistant", "content": visible_content,
+                                         "tool_calls": valid if can_park_tools else []}]
             digest = self._continuation_digest(expected, scope=turn.scope, model=digest_model,
                                                effort=turn.effort, tools=digest_tools, tool_choice=digest_choice)
             channel.count = len(expected)
             channel.digest = digest
-            channel.call_ids = tuple(ids)
+            channel.call_ids = tuple(ids) if can_park_tools else ()
             turn.reusable = bool(digest)
         if turn.events is None:
             if turn.reusable:
                 self._park_channel(turn)
             else:
-                self._close_turn_channel(turn)
+                self._close_turn_channel(turn, graceful=not turn.timed_out and not self._turn_stopped(turn))
         return completion
 
     def _stream(self, turn: _Turn, kwargs: dict[str, Any]) -> Any:
@@ -1284,15 +2331,7 @@ class AgyACPClient(ACPClient):
                         yield self._stream_chunk(kwargs, "reasoning_content", reasoning)
                         choice.message.reasoning_content = None
                         choice.message.reasoning = None
-                    try:
-                        from agent.acp_openai_bridge import completion_to_stream_chunks
-                    except Exception:  # Hermes moved the bridge: degrade to one final chunk
-                        logger.warning("%s could not import completion_to_stream_chunks; "
-                                       "ending the stream with a local final chunk.", self.label)
-                        yield from self._fallback_stream_chunks(completion)
-                        finished = True
-                        return
-                    yield from completion_to_stream_chunks(completion)
+                    yield from self._final_stream_chunks(completion)
                     finished = True
                     return
                 field, text = event
@@ -1300,10 +2339,11 @@ class AgyACPClient(ACPClient):
         finally:
             parked = bool(finished and turn.reusable and self._park_channel(turn))
             with self._active_process_lock:
+                graceful_close = finished and not turn.timed_out and not turn.stopped and not self._cancelled
                 turn.stopped = True
                 proc = turn.proc if turn.proc in self._active_processes else None
             if not parked:
-                self._close_turn_channel(turn)
+                self._close_turn_channel(turn, graceful=graceful_close)
                 if proc is not None:
                     self._terminate_process(proc)
             worker.join(timeout=3)
@@ -1316,18 +2356,31 @@ class AgyACPClient(ACPClient):
                 if proc is not None:
                     self._terminate_process(proc)
 
-    def _fallback_stream_chunks(self, completion: Any) -> Any:
-        """One closing chunk carrying the tool calls and finish reason, used only when
-        Hermes' ``completion_to_stream_chunks`` bridge cannot be imported. Content and
-        reasoning were already streamed live by the time this runs."""
+    def _final_stream_chunks(self, completion: Any) -> Any:
+        """Emit the OpenAI closing sequence (indexed tool_calls + finish_reason, then usage chunk)."""
         choice = completion.choices[0]
         message = choice.message
-        delta = SimpleNamespace(role="assistant", content=None, reasoning_content=None,
-                                tool_calls=list(message.tool_calls or []) or None)
-        yield SimpleNamespace(model=getattr(completion, "model", None) or self.placeholder_model,
-                              usage=getattr(completion, "usage", None),
-                              choices=[SimpleNamespace(index=0, delta=delta,
-                                                       finish_reason=choice.finish_reason or "stop")])
+        model = getattr(completion, "model", None) or self.placeholder_model
+        tool_call_deltas = None
+        if message.tool_calls:
+            tool_call_deltas = [
+                SimpleNamespace(
+                    index=index, id=getattr(call, "id", None), type=getattr(call, "type", "function"),
+                    function=SimpleNamespace(name=getattr(call.function, "name", None),
+                                             arguments=getattr(call.function, "arguments", None)),
+                )
+                for index, call in enumerate(message.tool_calls)
+            ]
+        delta = SimpleNamespace(
+            role="assistant", content=message.content or None, tool_calls=tool_call_deltas,
+            reasoning_content=getattr(message, "reasoning_content", None),
+            reasoning=getattr(message, "reasoning", None),
+        )
+        yield SimpleNamespace(
+            model=model, usage=None,
+            choices=[SimpleNamespace(index=0, delta=delta, finish_reason=choice.finish_reason or "stop")],
+        )
+        yield SimpleNamespace(model=model, usage=getattr(completion, "usage", None), choices=[])
 
     def _stream_chunk(self, kwargs: dict[str, Any], field: str, text: str) -> Any:
         delta = SimpleNamespace(role="assistant", content=text if field == "content" else None,
