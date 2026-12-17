@@ -977,13 +977,6 @@ class AgainstFakeAgent(unittest.TestCase):
         self.assertNotIn("filler line", continued[0])
         self.assertNotIn("Available tools (OpenAI function schema)", continued[0])
 
-    def test_unapplied_model_setup_does_not_park_a_channel(self):
-        completion = self.client.chat.completions.create(
-            model="no-such-model", messages=[{"role": "user", "content": "CALL_TOOL"}],
-            tools=self._tools(), timeout=60, agy_session_scope="scope")
-        self.assertTrue(completion.choices[0].message.tool_calls)
-        self.assertIsNone(self.client._idle)
-
     def test_model_without_thought_levels_still_reuses_the_session(self):
         # The Orchestrator models offer no thought_level, while Hermes still asks for an effort:
         # that must not count as a failed setup, or tool loops on those models never reuse.
@@ -1007,6 +1000,39 @@ class AgainstFakeAgent(unittest.TestCase):
             self.client.chat.completions.create(
                 model="gemini-4-carbon", reasoning_effort="high",
                 messages=[{"role": "user", "content": "hi"}], timeout=60)
+
+    def test_unoffered_model_reuses_the_session_and_warns_once(self):
+        # A fresh session falls back to the same default, so an unoffered model must not block
+        # reuse (that resent the whole transcript every round) nor warn on every round.
+        log = Path(self.tmp) / "prompts.jsonl"
+        os.environ["FAKE_AGY_PROMPT_LOG"] = str(log)
+        user = {"role": "user", "content": "CALL_TOOL"}
+        kwargs = {"model": "no-such-model", "tools": self._tools(), "timeout": 60, "agy_session_scope": "scope"}
+        with self.assertLogs(m.logger, level="WARNING") as logs:
+            first = self.client.chat.completions.create(messages=[user], **kwargs)
+            self.assertIsNotNone(self.client._idle)
+            tool = {"role": "tool", "tool_call_id": first.choices[0].message.tool_calls[0].id, "content": "result"}
+            self.client.chat.completions.create(messages=[user, self._assistant_row(first), tool], **kwargs)
+        self.assertEqual(sum("does not offer model 'no-such-model'" in line for line in logs.output), 1)
+        prompts = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(len(prompts), 2)
+        self.assertIn("Continue the same Hermes request using only these new tool results", prompts[1])
+
+    def test_reused_turn_without_tools_claims_no_tool_instructions(self):
+        log = Path(self.tmp) / "prompts.jsonl"
+        os.environ["FAKE_AGY_PROMPT_LOG"] = str(log)
+        kwargs = {"model": "gemini-4-carbon", "timeout": 60, "agy_session_scope": "scope"}
+        user = {"role": "user", "content": "hi"}
+        first = self.client.chat.completions.create(messages=[user], **kwargs)
+        self.assertIsNotNone(self.client._idle)
+        assistant = {"role": "assistant", "content": first.choices[0].message.content}
+        self.client.chat.completions.create(
+            messages=[user, assistant, {"role": "user", "content": "follow-up"}], **kwargs)
+        prompts = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(len(prompts), 2)
+        self.assertTrue(prompts[1].startswith(
+            "Continue the same Hermes conversation with this new user message.\n\nConversation transcript:"))
+        self.assertNotIn("tool instructions", prompts[1])
 
     def test_model_selection_refreshes_effort_vocabulary_before_setting_it(self):
         os.environ["FAKE_AGY_NO_HIGH_AFTER_MODEL"] = "1"

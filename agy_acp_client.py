@@ -1667,6 +1667,7 @@ class AgyACPClient(ACPClient):
         super().__init__(*args, **kwargs)
         self._hermes_cwd = self._base_acp_cwd
         self._idle: _Continuation | None = None
+        self._unoffered_models: set[str] = set()
 
     @property
     def _acp_cwd(self) -> str:
@@ -2024,8 +2025,12 @@ class AgyACPClient(ACPClient):
                         chosen = ""
                         turn.setup_ok = False
                 elif model and model != self.placeholder_model and not chosen:
-                    logger.warning("%s does not offer model %r; using the session default.", self.label, model)
-                    turn.setup_ok = False
+                    # Not a setup failure: every fresh session falls back to the same default, so a
+                    # parked one stays equivalent. Blocking reuse here resent the whole transcript
+                    # every round. Warn once per model instead of once per round.
+                    if model not in self._unoffered_models:
+                        self._unoffered_models.add(model)
+                        logger.warning("%s does not offer model %r; using the session default.", self.label, model)
                 turn.model = chosen
                 effort = suffix_effort or turn.effort
                 levels = _option_values(_config_option(session, "thought_level"))
@@ -2069,8 +2074,10 @@ class AgyACPClient(ACPClient):
                     lead = "Continue the same Hermes conversation with these new tool results and user message."
                 else:
                     lead = "Continue the same Hermes conversation with this new user message."
+                # Reuse requires the same tool set (it is in the digest); only the nonce changes.
+                # Without tools there are no instructions or nonce to replace.
                 header = (f"{lead} The following tool instructions and nonce replace the previous ones. "
-                          "Inside <tool_call> tags, arguments must be a JSON object.")
+                          "Inside <tool_call> tags, arguments must be a JSON object." if turn.tools else lead)
                 header = _with_tool_guidance(header, turn.tools, turn.nonce)
                 _, _, transcript = prompt_text.partition("\n\nConversation transcript:\n\n")
                 transcript = transcript.removesuffix("\n\nContinue the conversation from the latest user request.")
