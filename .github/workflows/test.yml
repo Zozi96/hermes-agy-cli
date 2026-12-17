@@ -44,4 +44,9 @@ jobs:
         working-directory: plugin
         env:
           HERMES_AGENT_SRC: ${{ github.workspace }}/hermes-src
+          # Hermes points TMPDIR at <HERMES_HOME>/cache/scratch at boot; when a
+          # test's Hermes home is a TemporaryDirectory that gets cleaned up,
+          # TMPDIR dangles and every later TemporaryDirectory() fails with
+          # FileNotFoundError. Pin a stable temp dir for the suite.
+          TMPDIR: ${{ runner.temp }}
         run: uv run --project ../hermes-src python -m unittest discover -s tests -v
