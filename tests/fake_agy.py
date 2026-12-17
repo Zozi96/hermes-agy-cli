@@ -33,10 +33,13 @@ def update(kind, text):
 
 
 def result(mid, usage=None):
+    # Like real agy: the context is 100 tokens per prompt so far, and ``inputTokens`` counts only
+    # its uncached part, so input + cachedRead + output = totalTokens.
     turn = max(1, state["prompts"])
+    cached = 40 if turn == 1 else 100 * (turn - 1)
     default_usage = {
-        "inputTokens": 100 * turn, "outputTokens": 7,
-        "cachedReadTokens": 40 if turn == 1 else 100 * (turn - 1),
+        "inputTokens": 100 * turn - cached, "outputTokens": 7,
+        "cachedReadTokens": cached,
         "cachedWriteTokens": 0, "thoughtTokens": 3, "totalTokens": 100 * turn + 7,
     }
     send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn", "usage": usage or default_usage}})

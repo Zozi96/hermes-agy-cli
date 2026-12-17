@@ -172,17 +172,26 @@ class PureHelpers(unittest.TestCase):
         merged = m._merge_part_usage(parts)
         self.assertEqual(merged, {
             "inputTokens": 320, "cachedReadTokens": 210, "cachedWriteTokens": 0,
-            "outputTokens": 31, "thoughtTokens": 12, "totalTokens": 351,
+            "outputTokens": 31, "thoughtTokens": 12, "totalTokens": 561,  # (320 + 210) prompt + 31 output
         })
         # Missing final usage falls back to the last part that reported inputTokens.
         fallback = m._merge_part_usage([parts[0], parts[1], None, {"outputTokens": 5}])
         self.assertEqual(fallback["inputTokens"], 210)
         self.assertEqual(fallback["cachedReadTokens"], 100)
         self.assertEqual(fallback["outputTokens"], 21)
-        self.assertEqual(fallback["totalTokens"], 231)
+        self.assertEqual(fallback["totalTokens"], 341)  # (210 + 100 + 10) prompt + 21 output
         # Bools and non-finite numbers are ignored; empty input returns {}.
         self.assertEqual(m._merge_part_usage([None, "bad"]), {})
         self.assertEqual(m._merge_part_usage([{"inputTokens": True, "outputTokens": float("inf")}]), {})
+
+    def test_usage_counts_cached_tokens_as_prompt(self):
+        # Numbers from a live agy 1.5.32 turn: inputTokens is only the uncached part of the prompt.
+        usage = m._usage({"inputTokens": 2144, "outputTokens": 19, "cachedReadTokens": 58366,
+                          "cachedWriteTokens": 0, "thoughtTokens": 17, "totalTokens": 60529})
+        self.assertEqual(usage.prompt_tokens, 2144 + 58366)
+        self.assertEqual(usage.prompt_tokens_details.cached_tokens, 58366)
+        self.assertEqual(usage.total_tokens, 60529)
+        self.assertEqual(usage.total_tokens, usage.prompt_tokens + usage.completion_tokens)
 
 
 class AgainstFakeAgent(unittest.TestCase):

@@ -230,13 +230,21 @@ def _token_count(value: Any) -> int | None:
     return int(value)
 
 
+def _prompt_tokens(raw: dict[str, Any]) -> int:
+    """agy's ``inputTokens`` leaves out cached tokens (verified live against 1.5.32: input 2144 +
+    cachedRead 58366 + output 19 = totalTokens 60529 = usage_update ``used``), while OpenAI's
+    ``prompt_tokens`` includes them. Without the sum Hermes sees only max(uncached, cached) and
+    under-reads the context, so compression fires late."""
+    return sum(_token_count(raw.get(key)) or 0 for key in ("inputTokens", "cachedReadTokens", "cachedWriteTokens"))
+
+
 def _usage(raw: Any) -> Any:
     raw = raw if isinstance(raw, dict) else {}
 
     def count(key: str) -> int:
         return _token_count(raw.get(key)) or 0
 
-    prompt, output = count("inputTokens"), count("outputTokens")
+    prompt, output = _prompt_tokens(raw), count("outputTokens")
     return SimpleNamespace(
         prompt_tokens=prompt,
         completion_tokens=output,
@@ -252,8 +260,9 @@ def _merge_part_usage(raws: list[Any]) -> dict[str, int]:
 
     Each part carries the full accumulated session context up to that point, so prompt-side
     counts come from the last part that reported ``inputTokens`` (avoiding quadratic inflation
-    that triggers premature Hermes compression and keeping ``cachedReadTokens <= inputTokens``).
-    Output and reasoning tokens are generated per call and summed across parts.
+    that triggers premature Hermes compression). Output and reasoning tokens are generated per
+    call and summed across parts; the total is that part's whole prompt (see ``_prompt_tokens``)
+    plus the summed output.
     """
     dicts = [raw for raw in raws if isinstance(raw, dict)]
     if not dicts:
@@ -268,7 +277,7 @@ def _merge_part_usage(raws: list[Any]) -> dict[str, int]:
         if values:
             merged[key] = sum(values)
     if "inputTokens" in merged or "outputTokens" in merged:
-        merged["totalTokens"] = merged.get("inputTokens", 0) + merged.get("outputTokens", 0)
+        merged["totalTokens"] = _prompt_tokens(merged) + merged.get("outputTokens", 0)
     elif (value := _token_count(prompt_source.get("totalTokens"))) is not None:
         merged["totalTokens"] = value
     return merged
