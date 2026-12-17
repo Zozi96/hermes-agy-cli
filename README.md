@@ -37,9 +37,26 @@ Check routing with `-v`: a `Provider fallback:` line means another provider answ
 
 ## Models and reasoning effort
 
-The plugin offers the models your account advertises in `session/new`. With agy 1.5.31: `gemini-4-neon`, `gemini-4-carbon`, `gemini-4-hydrogen`, `gemini-pro-orchestrator-neon`, `gemini-pro-orchestrator`, `gemini-pro-orchestrator-argon`, `claude-opus-5-5`, `claude-sonnet-5-5`.
+The plugin offers the models your account advertises in `session/new`. With agy 1.6.0: `gemini-4-neon`, `gemini-4-carbon`, `gemini-4-hydrogen`, `gemini-pro-orchestrator-neon`, `gemini-pro-orchestrator`, `claude-opus-5-5`, `claude-sonnet-5-5`.
 
 Hermes' reasoning effort (`--reasoning`, `agent.reasoning_effort`, `/reasoning low|medium|high|xhigh`) becomes agy's `thought_level` (`minimal` maps to `low`, `max` to `xhigh`). The combined ids from `agy models`, such as `gemini-4-neon-low`, also work; the suffix sets the effort. Effort is independent of transcript display: `/reasoning show` and `/reasoning hide` only control whether Hermes shows the client-visible reasoning summaries agy streams; they do not change `thought_level`.
+
+The Orchestrator models (`gemini-pro-orchestrator-neon`, `gemini-pro-orchestrator`) run on a fixed reasoning budget: agy offers them no `thought_level` and no effort-suffixed ids, so the plugin ignores any Hermes effort for them. Hermes' model picker and `hermes model` offer no effort for them; `/reasoning` still lists its levels, which have no effect there. Through this plugin they get the same instruction as every model, to act only through Hermes' tools, and the plugin neither shows nor approves agy-native actions, agy's own subagents included. For an orchestrator-and-executors setup, let Hermes delegate: run the parent on an Orchestrator model and route children to models that take an effort, for example:
+
+```yaml
+delegation:
+  max_spawn_depth: 2            # children may delegate once more
+  backend: model_map
+  backends:
+    model_map:
+      options:
+        - name: deep
+          description: Careful work; hard debugging and design.
+          provider: agy-cli
+          model: gemini-4-neon
+          reasoning_effort: high
+      default: deep
+```
 
 ## Quota and account status
 

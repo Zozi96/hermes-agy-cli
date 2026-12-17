@@ -1040,10 +1040,15 @@ class AgyACPClient(ACPClient):
                     except (RuntimeError, TimeoutError, OSError) as exc:
                         logger.warning("%s thought_level %r failed; using the session default: %s", self.label, effort, exc)
                         turn.setup_ok = False
+                # Neither case below is a setup failure: a model without that level runs at its own
+                # default in every fresh session too, so a parked session stays equivalent and may be
+                # reused. Only a failed RPC leaves the state unknown.
+                elif effort and not levels:
+                    # A fixed reasoning budget (the Orchestrator models offer no thought_level at all):
+                    # expected for every effort Hermes sends, so not worth a warning.
+                    logger.debug("%s model %r has a fixed reasoning budget; ignoring effort %r.",
+                                 self.label, chosen or model, effort)
                 elif effort:
-                    # Not a setup failure: a model without that level (the Orchestrator models offer
-                    # none) runs at its own default in every fresh session too, so a parked session
-                    # stays equivalent and may be reused. Only a failed RPC leaves the state unknown.
                     logger.warning("%s does not offer thought_level %r; using the session default.", self.label, effort)
                 # Pin the session mode to "default" (ask-before-edits) whenever agy offers it:
                 # the mode is the only mechanical brake on agy's native tools — in "accept-edits"

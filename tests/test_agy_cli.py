@@ -932,11 +932,20 @@ class AgainstFakeAgent(unittest.TestCase):
         self.assertEqual(len(prompts), 2)
         self.assertIn("Continue the same Hermes request using only these new tool results", prompts[1])
 
+    def test_fixed_budget_model_ignores_effort_without_a_warning(self):
+        os.environ["FAKE_AGY_NO_LEVELS_AFTER_MODEL"] = "1"
+        with self.assertNoLogs(m.logger, level="WARNING"):
+            self.client.chat.completions.create(
+                model="gemini-4-carbon", reasoning_effort="high",
+                messages=[{"role": "user", "content": "hi"}], timeout=60)
+
     def test_model_selection_refreshes_effort_vocabulary_before_setting_it(self):
         os.environ["FAKE_AGY_NO_HIGH_AFTER_MODEL"] = "1"
-        completion = self.client.chat.completions.create(
-            model="gemini-4-carbon", reasoning_effort="high",
-            messages=[{"role": "user", "content": "hi"}], timeout=60)
+        with self.assertLogs(m.logger, level="WARNING") as logs:  # a level the model lacks still warns
+            completion = self.client.chat.completions.create(
+                model="gemini-4-carbon", reasoning_effort="high",
+                messages=[{"role": "user", "content": "hi"}], timeout=60)
+        self.assertTrue(any("does not offer thought_level 'high'" in line for line in logs.output))
         state = self._state(completion)
         self.assertEqual((state["model"], state["thought_level"]), ("gemini-4-carbon", "medium"))
         self.assertEqual(state["failed_thought_level"], 0)
@@ -1083,6 +1092,29 @@ class AccountUsageAndStreamingDecision(unittest.TestCase):
                 mock.patch.object(m.subprocess, "run") as not_launched:
             self.assertIsNone(m.fetch_agy_usage("agy-cli"))
         not_launched.assert_not_called()
+
+    def test_profile_declares_no_efforts_for_fixed_budget_orchestrator_models(self):
+        profile = profile_module().agy_cli
+        for model in ("gemini-pro-orchestrator", "gemini-pro-orchestrator-neon"):
+            self.assertEqual(profile.supported_reasoning_efforts(model), ())
+        for model in ("gemini-4-neon", "claude-opus-5-5", None):
+            self.assertEqual(profile.supported_reasoning_efforts(model), m.AGY_EFFORTS)
+
+    def test_picker_and_setup_hide_effort_for_fixed_budget_models(self):
+        profile = profile_module().agy_cli
+        from agent.models_dev import get_model_capabilities
+        from hermes_cli.inventory import _apply_capabilities
+        from hermes_cli.main_provider_setup import _main_model_reasoning_efforts
+
+        rows = [{"slug": profile.name, "models": ["gemini-pro-orchestrator-neon", "gemini-4-neon"]}]
+        with mock.patch("providers.get_provider_profile", return_value=profile):
+            for model in ("gemini-pro-orchestrator", "gemini-pro-orchestrator-neon"):
+                self.assertIs(get_model_capabilities(profile.name, model, config={}).supports_reasoning, False)
+                self.assertIsNone(_main_model_reasoning_efforts(model, profile.name))
+            self.assertTrue(_main_model_reasoning_efforts("gemini-4-neon", profile.name))
+            _apply_capabilities(rows, metadata_config={})
+        self.assertFalse(rows[0]["capabilities"]["gemini-pro-orchestrator-neon"]["reasoning"])
+        self.assertTrue(rows[0]["capabilities"]["gemini-4-neon"]["reasoning"])
 
     def test_profile_hook_hashes_the_scoped_conversation_without_leaking_ids(self):
         module = profile_module()

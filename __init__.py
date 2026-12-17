@@ -7,6 +7,7 @@ shape Hermes expects. Auth comes from the CLI's own login (``agy login``), never
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 from typing import Any
 
@@ -19,10 +20,17 @@ _FAMILIES = (
     "gemini-4-hydrogen",
     "gemini-pro-orchestrator-neon",
     "gemini-pro-orchestrator",
-    "gemini-pro-orchestrator-argon",
     "claude-opus-5-5",
     "claude-sonnet-5-5",
 )
+# agy runs its Orchestrator models on a fixed reasoning budget: no thought_level, no effort-suffixed ids.
+_FIXED_BUDGET_PREFIX = "gemini-pro-orchestrator"
+
+
+def _fixed_budget(model: str | None) -> bool:
+    return str(model or "").strip().startswith(_FIXED_BUDGET_PREFIX)
+
+
 # Context window agy reports in its usage_update (`size`) per family prefix, agy 1.5.31.
 _CONTEXT = (("gemini-", 1_048_576), ("claude-", 1_000_000))
 
@@ -51,7 +59,8 @@ class AgyACPProfile(ProviderProfile):
     def supported_reasoning_efforts(self, model: str | None) -> tuple[str, ...]:
         from .agy_acp_client import AGY_EFFORTS
 
-        return AGY_EFFORTS
+        # () is Hermes' "accepts no reasoning parameters"; it answers by name, never by probing agy.
+        return () if _fixed_budget(model) else AGY_EFFORTS
 
     def build_api_kwargs_extras(self, *, reasoning_config: dict | None = None, **context: Any) -> tuple[dict, dict]:
         """Hand Hermes' effort to the client and scope ACP reuse to this Hermes conversation."""
@@ -127,6 +136,14 @@ class AgyACPProfile(ProviderProfile):
 
 
 _CAN_STREAM = hasattr(ProviderProfile, "supports_streaming")
+_PROFILE_FIELDS = ({f.name for f in dataclasses.fields(ProviderProfile)}
+                   if dataclasses.is_dataclass(ProviderProfile) else set())
+# Hide the effort controls of the fixed-budget models in the model picker and `hermes model`.
+# Only passed to a Hermes whose profile knows the field: an older one would reject the keyword.
+_REASONING_DECLARATIONS = {
+    "model_capabilities": {m: {"supports_reasoning": False} for m in _FAMILIES if _fixed_budget(m)},
+    "setup_reasoning_efforts": lambda model: () if _fixed_budget(model) else None,
+}
 
 agy_cli = AgyACPProfile(
     # "agy", "agy-acp" and "antigravity-acp" are taken by the community antigravity-acp-provider
@@ -147,6 +164,7 @@ agy_cli = AgyACPProfile(
     login_args=("login",),
     fallback_models=_FAMILIES,
     **({"supports_streaming": True} if _CAN_STREAM else {}),
+    **{key: value for key, value in _REASONING_DECLARATIONS.items() if key in _PROFILE_FIELDS},
 )
 
 register_provider(agy_cli)
