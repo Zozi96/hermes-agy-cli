@@ -641,8 +641,14 @@ class AgainstFakeAgent(unittest.TestCase):
         self.assertIsNotNone(self.client._idle)
         self.assertFalse(self.client.is_closed)
         self.assertEqual(int(Path(self.pidfile).read_text()), helper)
+        # The fake model reuses call_1 every round, as Gemini does. Hermes renames an id its
+        # history already holds; the plugin must have done so first or round three resends all.
+        from agent.message_sanitization import uniquify_tool_call_ids
+        uniquify_tool_call_ids(second.choices[0].message.tool_calls, taken={call1})
         assistant2 = self._assistant_row(second)
         call2 = second.choices[0].message.tool_calls[0].id
+        self.assertEqual((call1, call2, second.choices[0].message.tool_calls[0].call_id),
+                         ("call_1", "call_1_d2", "call_1_d2"))
         tool2 = {"role": "tool", "tool_call_id": call2, "content": "second-result"}
 
         third = self.client.chat.completions.create(messages=[user, assistant1, tool1, assistant2, tool2], **kwargs)

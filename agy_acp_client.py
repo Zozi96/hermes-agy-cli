@@ -26,6 +26,7 @@ from __future__ import annotations
 import contextlib
 import contextvars
 import hashlib
+import itertools
 import json
 import logging
 import math
@@ -62,7 +63,9 @@ _FINISH_REASONS = {"end_turn": "stop", "max_tokens": "length", "max_turn_request
 DEFAULT_MAX_PROMPT_BYTES = 160_000
 _MIN_PROMPT_BYTES = 2_048
 _PART_HEADER_RESERVE = 400
-_IDLE_SECONDS = 90.0
+# Long enough to outlast a build or test run between tool rounds: a parked child that expires
+# costs the next round a fresh session and a full resend, often split into parts.
+_IDLE_SECONDS = 300.0
 _REUSE_OFF = {"0", "false", "no", "off"}
 _SECRET_NAME = re.compile(r"(?i)(api[_-]?key|token|secret|password|passwd|credential|private[_-]?key)")
 _ANSI_ESCAPE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
@@ -410,6 +413,28 @@ def _canonical_message(message: dict[str, Any]) -> dict[str, Any]:
     if role == "assistant":
         canonical["tool_calls"] = [_canonical_call(call) for call in (message.get("tool_calls") or [])]
     return canonical
+
+
+def _uniquify_call_ids(calls: list[Any], messages: Any) -> None:
+    """Rename a call id the transcript already used to ``<id>_d<n>``, as Hermes would.
+
+    Models often restart at ``call_1`` each round. Hermes renames such an id after the turn, so
+    the next round's transcript would no longer match the parked continuation and that round
+    would start a fresh session and resend everything. Renaming here first keeps both in step.
+    """
+    seen = {_call_fields(call)[0] for message in messages or []
+            if isinstance(message, dict) and message.get("role") == "assistant"
+            for call in message.get("tool_calls") or []}
+    for call in calls:
+        call_id = _call_fields(call)[0]
+        if not call_id:
+            continue
+        if call_id in seen:
+            call_id = next(f"{call_id}_d{n}" for n in itertools.count(2) if f"{call_id}_d{n}" not in seen)
+            for key in ("id", "call_id"):  # Hermes reads call_id before id
+                if getattr(call, key, None):
+                    setattr(call, key, call_id)
+        seen.add(call_id)
 
 
 def _project_tool_results(messages: Any) -> list[dict[str, Any]]:
@@ -1175,6 +1200,7 @@ class AgyACPClient(ACPClient):
         valid = [call for call in calls if self._valid_tool_call(call, turn.tools, turn.nonce)]
         if len(valid) != len(calls):
             message.tool_calls = valid
+        _uniquify_call_ids(valid, full_messages)
         if message.content:
             message.content = _strip_unfinished_tool_markup(message.content) or None
         if message.content and message.tool_calls and _SELF_TALK.search(message.content):
