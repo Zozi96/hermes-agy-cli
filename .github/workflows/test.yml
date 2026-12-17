@@ -27,21 +27,21 @@ jobs:
         with:
           repository: NousResearch/hermes-agent
           path: hermes-src
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          # Hermes supports 3.14 only: its dependency pins carry
-          # python_version >= '3.14' markers, so on an older interpreter pip
-          # installs none of them and the suite silently skips every test.
-          python-version: "3.14"
+      # Hermes is a uv project: its dependency pins are gated on Python 3.14
+      # and its internal conflicts are reconciled by [tool.uv] overrides in
+      # its pyproject, which pip ignores (pip install fails to resolve, and on
+      # an older interpreter it installs nothing and the suite silently skips
+      # every test). Install with uv sync, exactly like a local checkout.
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
       - name: Install Hermes from source
-        run: pip install -e ./hermes-src
+        run: uv sync --project hermes-src --python 3.14
       - name: Verify Hermes imports (a silent skip must fail the run)
         env:
           HERMES_AGENT_SRC: ${{ github.workspace }}/hermes-src
-        run: python -c "import sys; sys.path.insert(0, r'${{ github.workspace }}/hermes-src'); import agent.acp_client; print('hermes import ok')"
+        run: uv run --project hermes-src python -c "import sys; sys.path.insert(0, r'${{ github.workspace }}/hermes-src'); import agent.acp_client; print('hermes import ok')"
       - name: Run the plugin test suite
         working-directory: plugin
         env:
           HERMES_AGENT_SRC: ${{ github.workspace }}/hermes-src
-        run: python -m unittest discover -s tests -v
+        run: uv run --project ../hermes-src python -m unittest discover -s tests -v
