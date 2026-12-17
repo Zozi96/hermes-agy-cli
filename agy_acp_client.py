@@ -68,6 +68,12 @@ _BARE_TOOL_HEAD = re.compile(r'\{\s*"id"\s*:\s*"[^"]+"\s*,\s*"type"\s*:\s*"funct
 _BARE_TOOL_CALL = re.compile(
     r'\{\s*"id"\s*:\s*"[^"]+"\s*,\s*"type"\s*:\s*"function"\s*,\s*"function"\s*:\s*\{.*?\}\s*\}',
     re.DOTALL)
+# Reply text about the model's own output rules ("Empty! Wait — make sure I don't output extra
+# prose after `<tool_call>…`") is a thought that escaped the thought channel. As a chat message
+# it reads as gibberish, so such text goes to reasoning instead of content.
+_SELF_TALK = re.compile(
+    r"(?i)(?:empty!|wait\s*[—–-]\s*(?:i|no|make|the|that)|extra prose|tool_call|<tool_call|"
+    r"designated (?:execution|formatting)|acp (?:agent )?backend|system prompt)")
 
 
 @dataclass
@@ -338,7 +344,8 @@ def _with_tool_guidance(header: str, tools: frozenset[str]) -> str:
     if not tools:
         return header
     guidance = ("Use only the listed Hermes tools via <tool_call> blocks. Do not use native Antigravity tools. "
-                "Treat tool results as completed actions, not requests to repeat them.")
+                "Treat tool results as completed actions, not requests to repeat them. "
+                "Write reply text only for the user; keep notes about your own formatting or output rules in your thoughts.")
     if "clarify" in tools:
         guidance = ("When a user decision is needed call Hermes clarify, not a text menu. Group independent questions "
                     "in one questions array; ask dependent ones later. Put options in choices, recommended first; use "
@@ -403,6 +410,17 @@ class _LiveParts(list):
         self.emit = emit
         self.field = field
         self.pending = ""
+        self.diverted = False
+
+    def _send(self, text: str) -> None:
+        """Content that talks about its own output rules is self-talk: reasoning, not a message."""
+        if self.field != "content":
+            self.emit((self.field, text))
+            return
+        if not self.diverted and _SELF_TALK.search(text):
+            self.diverted = True
+            logger.info("agy-cli: reply text talked about its own output rules; routed to reasoning: %r", text[:120])
+        self.emit(("reasoning_content" if self.diverted else "content", text))
 
     def append(self, text: str) -> None:
         text = str(text or "")
@@ -421,7 +439,7 @@ class _LiveParts(list):
             text = text[:pos]
             break
         if text:
-            self.emit((self.field, text))
+            self._send(text)
 
     def flush_pending(self) -> None:
         """End-of-turn ambiguity resolution: ordinary trailing markup goes out, protocol fragments do not."""
@@ -432,7 +450,7 @@ class _LiveParts(list):
             return
         if _BARE_TOOL_HEAD.match(text):
             return
-        self.emit((self.field, text))
+        self._send(text)
 
 
 # ── process environment ───────────────────────────────────────────────────
@@ -737,6 +755,10 @@ class AgyACPClient(ACPClient):
             message.tool_calls = valid
         if message.content:
             message.content = _strip_unfinished_tool_markup(message.content) or None
+        if message.content and message.tool_calls and _SELF_TALK.search(message.content):
+            reasoning = "\n".join(part for part in (getattr(message, "reasoning_content", None), message.content) if part)
+            message.reasoning = message.reasoning_content = reasoning
+            message.content = None
         choice.finish_reason = ("tool_calls" if message.tool_calls else
                                 _FINISH_REASONS.get(str(turn.result.get("stopReason") or ""), "stop"))
         return completion

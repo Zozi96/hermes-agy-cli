@@ -154,6 +154,11 @@ for line in sys.stdin:
             update("agent_message_chunk", payload[len("<tool_call>") + 20:])
             result(mid)
             continue
+        if "LEAK_PROSE" in text:
+            update("agent_message_chunk", "Empty! Wait — make sure I don't output extra prose after `")
+            update("agent_message_chunk", xml_call(tool_call("skills_list", {})))
+            result(mid)
+            continue
         if "CLOSE_BLOCK" in text:
             update("agent_message_chunk", "first delta")
             time.sleep(600)

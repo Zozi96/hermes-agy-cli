@@ -1,6 +1,6 @@
 name: agy-cli
 kind: model-provider
-version: 0.3.0
+version: 0.3.1
 description: Google Antigravity (agy CLI) as a Hermes model provider over ACP stdio. Uses the CLI login, no API key. Windows, Linux and macOS.
 author: Zozimo Fernandez (Zozi96)
 license: MIT

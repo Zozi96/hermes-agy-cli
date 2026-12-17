@@ -121,6 +121,23 @@ class PureHelpers(unittest.TestCase):
         self.assertEqual(events, [("content", "before ")])
         self.assertEqual(incomplete.pending, "")
 
+    def test_self_talk_about_output_rules_goes_to_reasoning_not_content(self):
+        events = []
+        parts = m._LiveParts(events.append, "content")
+        parts.append("Empty! Wait — make sure I don't ")
+        parts.append("output extra prose after `")
+        parts.append("<tool_call>{}</tool_call>")
+        parts.flush_pending()
+        self.assertEqual([field for field, _ in events], ["reasoning_content"] * 2)
+        self.assertEqual("".join(text for _, text in events),
+                         "Empty! Wait — make sure I don't output extra prose after `")
+        for preamble in ("Choosing ", "I'll look at the screenshot first.",
+                         "I'll start by reading the repo rules and the target files in parallel."):
+            events = []
+            parts = m._LiveParts(events.append, "content")
+            parts.append(preamble)
+            self.assertEqual(events, [("content", preamble)])
+
     def test_normalize_effort(self):
         self.assertEqual([m.normalize_effort(e) for e in ("none", "minimal", "low", "high", "max", "", "weird")],
                          [None, "low", "low", "high", "xhigh", None, None])
@@ -203,6 +220,27 @@ class AgainstFakeAgent(unittest.TestCase):
         self.assertEqual(choice.finish_reason, "tool_calls")
         self.assertEqual(choice.message.tool_calls[0].function.name, "skills_list")
         self.assertEqual(json.loads(choice.message.tool_calls[0].function.arguments), {})
+
+    def test_leaked_reply_text_goes_to_reasoning_with_the_tool_call(self):
+        tools = [{"type": "function", "function": {"name": "skills_list", "description": "x",
+                                                   "parameters": {"type": "object", "properties": {}}}}]
+        chunks = list(self.client.chat.completions.create(
+            model="gemini-4-neon", messages=[{"role": "user", "content": "LEAK_PROSE"}], tools=tools,
+            stream=True, timeout=60))
+        content = "".join((c.choices[0].delta.content or "") for c in chunks if c.choices)
+        self.assertEqual(content, "")
+        reasoning = "".join((c.choices[0].delta.reasoning_content or "") for c in chunks if c.choices)
+        self.assertIn("Empty! Wait", reasoning)
+        final = next(c for c in chunks if c.choices and c.choices[0].finish_reason)
+        self.assertEqual(final.choices[0].finish_reason, "tool_calls")
+        self.assertEqual(final.choices[0].delta.tool_calls[0].function.name, "skills_list")
+
+        completion = self.client.chat.completions.create(
+            model="gemini-4-neon", messages=[{"role": "user", "content": "LEAK_PROSE"}], tools=tools, timeout=60)
+        message = completion.choices[0].message
+        self.assertFalse(message.content)
+        self.assertIn("Empty! Wait", message.reasoning_content)
+        self.assertEqual(message.tool_calls[0].function.name, "skills_list")
 
     def test_blank_line_hint_is_scoped_to_execute_code(self):
         log = Path(self.tmp) / "prompts.jsonl"
