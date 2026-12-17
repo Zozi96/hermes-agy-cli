@@ -1,0 +1,40 @@
+name: test
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    # Weekly drift check against Hermes main: the plugin subclasses Hermes'
+    # ACPClient and touches private members, so upstream drift must surface
+    # here before it surfaces for users.
+    - cron: "17 6 * * 1"
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Check out the plugin
+        uses: actions/checkout@v4
+        with:
+          path: plugin
+      - name: Check out Hermes Agent (test dependency)
+        uses: actions/checkout@v4
+        with:
+          repository: NousResearch/hermes-agent
+          path: hermes-src
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install Hermes from source
+        run: pip install -e ./hermes-src
+      - name: Run the plugin test suite
+        working-directory: plugin
+        env:
+          HERMES_AGENT_SRC: ${{ github.workspace }}/hermes-src
+        run: python -m unittest discover -s tests -v

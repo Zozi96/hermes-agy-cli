@@ -16,7 +16,8 @@ import subprocess
 import sys
 import time
 
-state = {"model": "gemini-4-neon", "thought_level": "high", "prompts": 0}
+state = {"model": "gemini-4-neon", "thought_level": "high", "prompts": 0,
+         "mode": os.environ.get("FAKE_AGY_MODE", "default")}
 
 
 def send(message):
@@ -59,10 +60,17 @@ def options():
          "options": [{"value": v, "name": v} for v in ("gemini-4-neon", "gemini-4-carbon", "claude-opus-5-5")]},
         {"id": "thought_level", "category": "thought_level", "type": "select", "currentValue": state["thought_level"],
          "options": [{"value": v, "name": v} for v in ("low", "medium", "high", "xhigh")]},
+        {"id": "mode", "category": "mode", "type": "select", "currentValue": state["mode"],
+         "options": [{"value": v, "name": v} for v in ("default", "accept-edits", "plan")]},
     ]
 
 
-def tool_call(name, arguments, call_id="call_1"):
+current_nonce = ""
+
+
+def tool_call(name, arguments, call_id="call_1", include_nonce=True):
+    if include_nonce and current_nonce:
+        arguments = {**arguments, "_agy_nonce": current_nonce}
     return {"id": call_id, "type": "function",
             "function": {"name": name, "arguments": json.dumps(arguments, separators=(",", ":"))}}
 
@@ -108,8 +116,11 @@ for line in sys.stdin:
         if os.environ.get("FAKE_AGY_PROMPT_LOG"):
             with open(os.environ["FAKE_AGY_PROMPT_LOG"], "a", encoding="utf-8") as fh:
                 fh.write(json.dumps(text) + "\n")
+        nonce_match = re.search(r'"_agy_nonce":\s*"([0-9a-f]+)"', text)
+        current_nonce = nonce_match.group(1) if nonce_match else ""
         seen = dict(state, leaked_secret=bool(os.environ.get("OPENAI_API_KEY")),
-                    auto_update_off=os.environ.get("AGY_CLI_DISABLE_AUTO_UPDATE") == "true")
+                    auto_update_off=os.environ.get("AGY_CLI_DISABLE_AUTO_UPDATE") == "true",
+                    argv=sys.argv[1:])
         reply = f"STATE {json.dumps(seen)}"
         ack = re.search(r"Reply only: (ACK \d+)\]", text)
         if ack:
@@ -213,10 +224,14 @@ for line in sys.stdin:
             continue
         elif "MULTI_TOOL" in text:
             reply = xml_call(tool_call("skills_list", {}, "multi_1")) + "\n" + xml_call(tool_call("skills_list", {}, "multi_2"))
+        elif "NO_NONCE" in text:
+            reply = xml_call(tool_call("skills_list", {}, "nononce_1", include_nonce=False))
         elif "CALL_TOOL" in text:
             reply = xml_call(tool_call("skills_list", {}))
         elif "CALL_CODE" in text or "BARE_CODE" in text:
             args = {"code": "print('\\nResults:')\nprint(42)"}
+            if current_nonce:
+                args["_agy_nonce"] = current_nonce
             call = {"id": "call_2", "type": "function", "function": {"name": "execute_code", "arguments": args}}
             if "BARE_CODE" in text:
                 call["function"]["arguments"] = json.dumps(args)

@@ -10,6 +10,7 @@ optional_env:
   - AGY_CLI_PATH
   - HERMES_AGY_ACP_ARGS
   - HERMES_AGY_ACP_MAX_PROMPT_BYTES
+  - HERMES_AGY_ACP_TIMING
 external_dependencies:
   - name: agy
     check: "agy --version"

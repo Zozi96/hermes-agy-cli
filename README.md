@@ -49,7 +49,7 @@ The current Hermes persistent display also shows just this limit in `/usage` and
 
 ## Hermes tools, forms and streaming
 
-The prompt asks agy to use only the offered Hermes tools through Hermes' `<tool_call>` bridge, and Hermes dispatches complete calls after validating their names and arguments. Direct ACP file and permission requests are refused; other agy-native behavior outside that bridge is unchanged. Enable Hermes' `clarify` tool when you want agy to ask questions through the native CLI/TUI form instead of printing a text menu.
+The prompt asks agy to use only the offered Hermes tools through Hermes' `<tool_call>` bridge, and Hermes dispatches complete calls after validating their names and arguments. Each turn also carries a random nonce that every call must repeat inside its arguments; calls without it are dropped, so tool markup the model merely quotes from a page, a file or a tool result is never dispatched. The nonce is stripped before Hermes runs the tool. Direct ACP file and permission requests are refused; other agy-native behavior outside that bridge is unchanged. Enable Hermes' `clarify` tool when you want agy to ask questions through the native CLI/TUI form instead of printing a text menu.
 
 Streaming is real streaming on Hermes versions with the `process://` external-process marker: ordinary answer text and provider-supplied client-visible reasoning summaries arrive during the turn, subject to Hermes' `/reasoning show|hide` display control. Private chain-of-thought is neither requested nor inferred. Tool-call markup is held back until Hermes can validate and dispatch complete offered calls. When that confirmed streaming seam is absent, registration falls back to legacy `acp://agy` and buffered responses. The plugin passes through the provider events agy sends; it does not promise richer UI behavior than those events contain.
 
@@ -60,12 +60,15 @@ Streaming is real streaming on Hermes versions with the `process://` external-pr
 | `HERMES_AGY_ACP_COMMAND` / `AGY_CLI_PATH` | Path to the `agy` binary |
 | `HERMES_AGY_ACP_ARGS` | Replaces the argv tail (default `acp`) |
 | `HERMES_AGY_ACP_MAX_PROMPT_BYTES` | Largest prompt sent as one message (default `160000`) |
+| `HERMES_AGY_ACP_TIMING` | Set to `1` to log per-phase timings (spawn, session setup, ACK parts, prompt, turn total) |
 
 Set them where the Hermes backend runs (its `.env` or service environment). A shell export reaches only a Hermes process started from that shell.
 
 ## Behavior
 
 - The agy child gets the real `HOME`, because agy finds its login through it (Windows Credential Manager, the Linux keyring or its config directory). Hermes provider and tool secrets are stripped from its environment, and `AGY_CLI_DISABLE_AUTO_UPDATE=true` stops self-updates mid-request.
+- Each session's ACP `mode` is pinned to `default` (ask before edits and commands) whenever agy offers it, so a session never inherits `accept-edits` from your agy settings. agy has no tools-off mode, so this pin, refusing direct ACP file and permission requests, and the prompt instruction together keep native agy tools behind Hermes' approvals.
+- `--dangerously-skip-permissions` is stripped from the ACP arguments if it appears there (for example via `HERMES_AGY_ACP_ARGS`): it auto-approves native agy tools and would bypass Hermes' approvals entirely.
 - Hermes tools travel as `<tool_call>` blocks. Inside these tags the plugin asks agy for `function.arguments` as a JSON object to avoid double escaping and retries. Untagged calls still require a JSON string. For `execute_code`, the plugin suggests a separate `print()` for blank lines. Direct ACP file and permission requests are refused, so approvals belong to Hermes.
 - Reply text that talks about the model's own output rules (a leaked thought such as "Empty! Wait — make sure I don't output extra prose after `<tool_call>`") goes to the reasoning channel instead of the chat message, and the tool call still parses. Real preambles ("I'll read the file first.") stay visible.
 - On finish, timeout or interrupt the plugin stops agy and every helper it started: `taskkill /T /F` on Windows, the process group (`SIGTERM`, then `SIGKILL`) on Linux and macOS.

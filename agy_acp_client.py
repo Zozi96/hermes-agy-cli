@@ -31,10 +31,12 @@ import math
 import os
 import queue
 import re
+import secrets
 import shutil
 import signal
 import subprocess
 import threading
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from types import SimpleNamespace
@@ -76,6 +78,13 @@ _SELF_TALK = re.compile(
     r"designated (?:execution|formatting)|acp (?:agent )?backend|system prompt)")
 
 
+# Arguments key that carries the per-turn tool-call nonce. The model is told to copy the
+# turn's nonce into every call's arguments; calls without it are dropped before dispatch,
+# so markup the model merely repeats (from a page, a file, a tool result) cannot become a
+# real Hermes tool call. The key is stripped before Hermes sees the arguments.
+_NONCE_KEY = "_agy_nonce"
+
+
 @dataclass
 class _Turn:
     effort: str | None = None
@@ -85,6 +94,7 @@ class _Turn:
     events: queue.SimpleQueue | None = None
     proc: subprocess.Popen[str] | None = None
     stopped: bool = False
+    nonce: str = ""
 
 
 _TURN: contextvars.ContextVar[_Turn | None] = contextvars.ContextVar("agy_cli_turn", default=None)
@@ -93,6 +103,31 @@ _TURN: contextvars.ContextVar[_Turn | None] = contextvars.ContextVar("agy_cli_tu
 # ── pure helpers ──────────────────────────────────────────────────────────
 def resolve_agy_command() -> str:
     return os.getenv("HERMES_AGY_ACP_COMMAND", "").strip() or os.getenv("AGY_CLI_PATH", "").strip() or "agy"
+
+
+# This flag auto-approves every native agy tool call, which would silently bypass Hermes'
+# own approvals (the plugin's whole tool story is that approvals belong to Hermes). It can
+# only reach the child through HERMES_AGY_ACP_ARGS / provider config, never from Hermes
+# itself, so it is stripped at spawn time instead of being passed through on trust.
+_FORBIDDEN_ACP_ARG = "--dangerously-skip-permissions"
+
+
+def sanitize_acp_args(args: Any) -> tuple[list[str], bool]:
+    """Drop the auto-approve flag (bare or ``=value`` form); returns (args, removed_any)."""
+    kept: list[str] = []
+    removed = False
+    for arg in args or ():
+        text = str(arg)
+        if text == _FORBIDDEN_ACP_ARG or text.startswith(_FORBIDDEN_ACP_ARG + "="):
+            removed = True
+            continue
+        kept.append(text)
+    return kept, removed
+
+
+def timing_enabled() -> bool:
+    """Opt-in phase timings (HERMES_AGY_ACP_TIMING=1): spawn, session setup, ACK parts, prompt."""
+    return os.getenv("HERMES_AGY_ACP_TIMING", "").strip().lower() in ("1", "true", "yes")
 
 
 def normalize_effort(effort: str | None) -> str | None:
@@ -340,12 +375,15 @@ def _project_tool_results(messages: Any) -> list[dict[str, Any]]:
     return projected
 
 
-def _with_tool_guidance(header: str, tools: frozenset[str]) -> str:
+def _with_tool_guidance(header: str, tools: frozenset[str], nonce: str = "") -> str:
     if not tools:
         return header
     guidance = ("Use only the listed Hermes tools via <tool_call> blocks. Do not use native Antigravity tools. "
                 "Treat tool results as completed actions, not requests to repeat them. "
                 "Write reply text only for the user; keep notes about your own formatting or output rules in your thoughts.")
+    if nonce:
+        guidance += (f' Every tool call you emit in this reply must include the field "{_NONCE_KEY}": "{nonce}" '
+                     "inside its function arguments object, with exactly this value. Calls without it are discarded.")
     if "clarify" in tools:
         guidance = ("When a user decision is needed call Hermes clarify, not a text menu. Group independent questions "
                     "in one questions array; ask dependent ones later. Put options in choices, recommended first; use "
@@ -460,6 +498,20 @@ def hide_window_flags() -> int:
 
 
 def _real_home() -> str:
+    """The OS user's real home (agy finds its login under it).
+
+    Prefers Hermes' own ``get_real_home``, which also repairs a profile HOME and knows
+    the Windows home variables; the local fallback keeps the plugin working if Hermes
+    moves it.
+    """
+    try:
+        from hermes_constants import get_real_home
+
+        home = str(get_real_home() or "").strip()
+        if home:
+            return home
+    except Exception:
+        pass
     home = os.environ.get("HOME", "").strip()
     if home:
         return home
@@ -619,10 +671,15 @@ class AgyACPClient(ACPClient):
         turn = _TURN.get()
         if self._cancelled or (turn is not None and turn.stopped):
             raise RuntimeError("Antigravity ACP request was cancelled before agy started.")
-        logger.info("%s spawning %s %s (cwd=%s)", self.label, self._acp_command, " ".join(self._acp_args), self._acp_cwd)
+        acp_args, stripped = sanitize_acp_args(self._acp_args)
+        if stripped:
+            logger.warning("%s removed %s from the ACP arguments: it auto-approves native agy "
+                           "tools and would bypass Hermes approvals.", self.label, _FORBIDDEN_ACP_ARG)
+        logger.info("%s spawning %s %s (cwd=%s)", self.label, self._acp_command, " ".join(acp_args), self._acp_cwd)
+        spawn_started = time.perf_counter()
         try:
             proc = subprocess.Popen(
-                [self._acp_command, *self._acp_args], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                [self._acp_command, *acp_args], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace", bufsize=1,
                 cwd=self._acp_cwd, env=child_env(), creationflags=hide_window_flags(),
                 start_new_session=not IS_WINDOWS,
@@ -641,18 +698,32 @@ class AgyACPClient(ACPClient):
         if cancelled:
             self._release_process(proc)
             raise RuntimeError("Antigravity ACP request was cancelled while agy was starting.")
+        if timing_enabled():
+            logger.info("%s timing spawn=%.3fs", self.label, time.perf_counter() - spawn_started)
         return proc
 
     def _terminate_process(self, proc: subprocess.Popen[str]) -> None:  # type: ignore[override]
         kill_process_tree(proc)
 
     def cancel(self) -> None:
-        """Hermes calls this on interrupt and then discards the client, so the latch is permanent."""
+        """Latch cancelled and kill the turn's processes.
+
+        Verified against Hermes main (agent/client_lifecycle.py): the only caller of a
+        provider client's ``cancel()`` is the cross-thread abort path, which poisons the
+        request slot so the pool never reuses that client — a permanent latch matches that
+        lifecycle. ``close()`` still clears it, so a client Hermes closes and unexpectedly
+        reuses starts fresh instead of failing every later request as "cancelled".
+        """
         with self._active_process_lock:
             self._cancelled = True
             procs = tuple(self._active_processes)
         for proc in procs:
             self._terminate_process(proc)
+
+    def close(self) -> None:
+        super().close()
+        with self._active_process_lock:
+            self._cancelled = False
 
     def list_model_entries(self, *, timeout_seconds: float = 30.0) -> list[dict[str, str]]:
         """``[{id, label, note}]`` from the account's ``session/new`` model option."""
@@ -671,8 +742,9 @@ class AgyACPClient(ACPClient):
         turn = _TURN.get() or _Turn()
         if not turn.tools:
             header = header.replace("Use ACP capabilities to complete tasks.", "Do not use native Antigravity tools.", 1)
-        header = _with_tool_guidance(header, turn.tools)
+        header = _with_tool_guidance(header, turn.tools, turn.nonce)
         prompt_text = header + separator + transcript
+        session_started = time.perf_counter()
         with self._session(timeout_seconds, allow_file_requests=False) as (session, request):
             session_id = str(session.get("sessionId") or "").strip()
             selection, suffix_effort, chosen = model_selection(session, model)
@@ -695,24 +767,57 @@ class AgyACPClient(ACPClient):
                     logger.warning("%s thought_level %r failed; using the session default: %s", self.label, effort, exc)
             elif effort:
                 logger.warning("%s does not offer thought_level %r; using the session default.", self.label, effort)
+            # Pin the session mode to "default" (ask-before-edits) whenever agy offers it:
+            # the mode is the only mechanical brake on agy's native tools — in "accept-edits"
+            # they edit without asking anyone — and the session would otherwise inherit
+            # whatever mode the user's own agy settings default to. There is no tools-off
+            # mode in agy's ACP surface (verified live against 1.5.25: default/accept-edits/plan),
+            # so this pin plus refusing ACP fs/permission requests is the strongest setting
+            # available; the prompt line above remains a second, weaker layer.
+            mode_option = _config_option(session, "mode")
+            if mode_option is not None and "default" in _option_values(mode_option) \
+                    and mode_option.get("currentValue") != "default":
+                try:
+                    request("session/set_config_option",
+                            {"sessionId": session_id, "configId": "mode", "value": "default"})
+                except (RuntimeError, TimeoutError, OSError) as exc:
+                    logger.warning("%s mode pin to 'default' failed; session mode stays %r: %s",
+                                   self.label, mode_option.get("currentValue"), exc)
+            if timing_enabled():
+                logger.info("%s timing session+selection=%.3fs", self.label, time.perf_counter() - session_started)
             limit = max_prompt_bytes()
             parts = split_prompt(prompt_text, limit - _PART_HEADER_RESERVE) if _utf8_len(prompt_text) > limit else [prompt_text]
             if len(parts) > 1:
                 logger.info("%s prompt is %d bytes, over the %d-byte single-message limit; sending it in %d parts",
                             self.label, _utf8_len(prompt_text), limit, len(parts))
             usages: list[Any] = []
+            ack_started = time.perf_counter()
             for index, part in enumerate(parts[:-1], 1):
                 if self._cancelled:
                     raise RuntimeError("Antigravity ACP request was cancelled.")
+                ack_text: list[str] = []
                 ack = request("session/prompt", {"sessionId": session_id, "prompt": [
-                    {"type": "text", "text": _part_header(index, len(parts)) + part}]}, text_parts=[], reasoning_parts=[])
+                    {"type": "text", "text": _part_header(index, len(parts)) + part}]},
+                    text_parts=ack_text, reasoning_parts=[])
                 usages.append(ack.get("usage") if isinstance(ack, dict) else None)
+                # The part only counts as delivered if agy answered with the expected ACK;
+                # a truncated or refused part used to pass silently and the final answer
+                # then quietly lacked the middle of the request.
+                if f"ACK {index}" not in "".join(ack_text):
+                    logger.warning("%s part %d of %d was not ACKed (reply: %.120s); "
+                                   "the answer may be based on an incomplete request.",
+                                   self.label, index, len(parts), "".join(ack_text))
+            if timing_enabled() and usages:
+                logger.info("%s timing ack_parts=%d %.3fs", self.label, len(usages), time.perf_counter() - ack_started)
             final = parts[-1] if len(parts) == 1 else _part_header(len(parts), len(parts)) + parts[-1]
             streaming = turn.events is not None
             text_parts: list[str] = _LiveParts(turn.events.put, "content") if streaming else []
             reasoning_parts: list[str] = _LiveParts(turn.events.put, "reasoning_content") if streaming else []
+            prompt_started = time.perf_counter()
             result = request("session/prompt", {"sessionId": session_id, "prompt": [{"type": "text", "text": final}]},
                              text_parts=text_parts, reasoning_parts=reasoning_parts)
+            if timing_enabled():
+                logger.info("%s timing final_prompt=%.3fs", self.label, time.perf_counter() - prompt_started)
             if streaming:
                 text_parts.flush_pending()
                 reasoning_parts.flush_pending()
@@ -725,12 +830,13 @@ class AgyACPClient(ACPClient):
         kwargs["messages"] = _project_tool_results(kwargs.get("messages"))
         if tools := kwargs.get("tools"):
             kwargs["tools"] = [_with_execute_code_hint(tool) for tool in tools]
+        offered = _tool_names(kwargs.get("tools"), kwargs.get("tool_choice"))
         turn = _Turn(effort=normalize_effort(kwargs.pop("reasoning_effort", None)),
-                     tools=_tool_names(kwargs.get("tools"), kwargs.get("tool_choice")))
+                     tools=offered, nonce=secrets.token_hex(4) if offered else "")
         return self._stream(turn, kwargs) if stream else self._complete(turn, kwargs)
 
     @staticmethod
-    def _valid_tool_call(call: Any, tools: frozenset[str]) -> bool:
+    def _valid_tool_call(call: Any, tools: frozenset[str], nonce: str = "") -> bool:
         function = getattr(call, "function", None)
         if getattr(function, "name", "") not in tools:
             return False
@@ -738,19 +844,32 @@ class AgyACPClient(ACPClient):
             arguments = json.loads(getattr(function, "arguments", "") or "")
         except (TypeError, ValueError, RecursionError):
             return False
-        return isinstance(arguments, dict)
+        if not isinstance(arguments, dict):
+            return False
+        if nonce:
+            if arguments.pop(_NONCE_KEY, None) != nonce:
+                return False
+            # Strip the marker so Hermes tools never receive it. If the call object
+            # turns out immutable the marker stays in the string; tools receive one
+            # extra unknown argument, which is the lesser failure.
+            with contextlib.suppress(Exception):
+                function.arguments = json.dumps(arguments)
+        return True
 
     def _complete(self, turn: _Turn, kwargs: dict[str, Any]) -> Any:
         token = _TURN.set(turn)
+        turn_started = time.perf_counter()
         try:
             completion = super()._create_chat_completion(stream=False, **kwargs)
         finally:
             _TURN.reset(token)
+            if timing_enabled():
+                logger.info("%s timing turn_total=%.3fs", self.label, time.perf_counter() - turn_started)
         completion.usage = _usage(turn.result.get("usage"))
         choice = completion.choices[0]
         message = choice.message
         calls = list(message.tool_calls or [])
-        valid = [call for call in calls if self._valid_tool_call(call, turn.tools)]
+        valid = [call for call in calls if self._valid_tool_call(call, turn.tools, turn.nonce)]
         if len(valid) != len(calls):
             message.tool_calls = valid
         if message.content:
@@ -792,8 +911,13 @@ class AgyACPClient(ACPClient):
                         yield self._stream_chunk(kwargs, "reasoning_content", reasoning)
                         choice.message.reasoning_content = None
                         choice.message.reasoning = None
-                    from agent.acp_openai_bridge import completion_to_stream_chunks
-
+                    try:
+                        from agent.acp_openai_bridge import completion_to_stream_chunks
+                    except Exception:  # Hermes moved the bridge: degrade to one final chunk
+                        logger.warning("%s could not import completion_to_stream_chunks; "
+                                       "ending the stream with a local final chunk.", self.label)
+                        yield from self._fallback_stream_chunks(completion)
+                        return
                     yield from completion_to_stream_chunks(completion)
                     return
                 field, text = event
@@ -805,6 +929,19 @@ class AgyACPClient(ACPClient):
             if proc is not None:
                 self._terminate_process(proc)
             worker.join(timeout=3)
+
+    def _fallback_stream_chunks(self, completion: Any) -> Any:
+        """One closing chunk carrying the tool calls and finish reason, used only when
+        Hermes' ``completion_to_stream_chunks`` bridge cannot be imported. Content and
+        reasoning were already streamed live by the time this runs."""
+        choice = completion.choices[0]
+        message = choice.message
+        delta = SimpleNamespace(role="assistant", content=None, reasoning_content=None,
+                                tool_calls=list(message.tool_calls or []) or None)
+        yield SimpleNamespace(model=getattr(completion, "model", None) or self.placeholder_model,
+                              usage=getattr(completion, "usage", None),
+                              choices=[SimpleNamespace(index=0, delta=delta,
+                                                       finish_reason=choice.finish_reason or "stop")])
 
     def _stream_chunk(self, kwargs: dict[str, Any], field: str, text: str) -> Any:
         delta = SimpleNamespace(role="assistant", content=text if field == "content" else None,

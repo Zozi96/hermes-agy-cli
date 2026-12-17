@@ -138,6 +138,26 @@ class PureHelpers(unittest.TestCase):
             parts.append(preamble)
             self.assertEqual(events, [("content", preamble)])
 
+    def test_valid_tool_call_requires_and_strips_the_nonce(self):
+        def call(args):
+            return SimpleNamespace(function=SimpleNamespace(name="skills_list", arguments=json.dumps(args)))
+
+        good = call({"x": 1, "_agy_nonce": "abc123"})
+        self.assertTrue(m.AgyACPClient._valid_tool_call(good, frozenset({"skills_list"}), "abc123"))
+        self.assertEqual(json.loads(good.function.arguments), {"x": 1})
+        self.assertFalse(m.AgyACPClient._valid_tool_call(call({"x": 1}), frozenset({"skills_list"}), "abc123"))
+        self.assertFalse(m.AgyACPClient._valid_tool_call(
+            call({"_agy_nonce": "other"}), frozenset({"skills_list"}), "abc123"))
+        # No nonce in play (no tools offered that turn): the marker is not required.
+        self.assertTrue(m.AgyACPClient._valid_tool_call(call({"x": 1}), frozenset({"skills_list"}), ""))
+
+    def test_sanitize_acp_args_strips_only_the_auto_approve_flag(self):
+        self.assertEqual(m.sanitize_acp_args(["acp"]), (["acp"], False))
+        self.assertEqual(m.sanitize_acp_args(["acp", "--dangerously-skip-permissions"]), (["acp"], True))
+        self.assertEqual(m.sanitize_acp_args(["acp", "--dangerously-skip-permissions=true"]), (["acp"], True))
+        self.assertEqual(m.sanitize_acp_args(["acp", "--agent", "x"]), (["acp", "--agent", "x"], False))
+        self.assertEqual(m.sanitize_acp_args(None), ([], False))
+
     def test_normalize_effort(self):
         self.assertEqual([m.normalize_effort(e) for e in ("none", "minimal", "low", "high", "max", "", "weird")],
                          [None, "low", "low", "high", "xhigh", None, None])
@@ -169,7 +189,7 @@ class AgainstFakeAgent(unittest.TestCase):
         self.tmp = self.enterContext(tempfile.TemporaryDirectory())
         self.pidfile = os.path.join(self.tmp, "helper.pid")
         self._env = {k: os.environ.get(k) for k in ("OPENAI_API_KEY", "FAKE_AGY_CHILD_PIDFILE", "FAKE_AGY_HANG",
-                                                 "FAKE_AGY_MAX_BYTES", "FAKE_AGY_PROMPT_LOG",
+                                                 "FAKE_AGY_MAX_BYTES", "FAKE_AGY_PROMPT_LOG", "FAKE_AGY_MODE",
                                                  "HERMES_AGY_ACP_MAX_PROMPT_BYTES", "FAKE_AGY_STREAM_SENTINEL", "FAKE_AGY_TARGET")}
         os.environ["OPENAI_API_KEY"] = "sk-test-not-real"
         os.environ["FAKE_AGY_CHILD_PIDFILE"] = self.pidfile
@@ -210,6 +230,29 @@ class AgainstFakeAgent(unittest.TestCase):
     def test_unknown_model_keeps_session_default(self):
         state = self._state(self._ask(model="no-such-model"))
         self.assertEqual((state["model"], state["thought_level"]), ("gemini-4-neon", "high"))
+
+    def test_session_mode_is_pinned_to_default(self):
+        os.environ["FAKE_AGY_MODE"] = "accept-edits"
+        state = self._state(self._ask(model="gemini-4-neon"))
+        self.assertEqual(state["mode"], "default")
+
+    def test_auto_approve_flag_never_reaches_the_child(self):
+        flagged = m.AgyACPClient(command=sys.executable,
+                                 args=[FAKE, "--dangerously-skip-permissions"], acp_cwd=self.tmp)
+        try:
+            completion = flagged.chat.completions.create(
+                model="gemini-4-neon", messages=[{"role": "user", "content": "hi"}], timeout=60)
+        finally:
+            flagged.close()
+        self.assertNotIn("--dangerously-skip-permissions", self._state(completion)["argv"])
+
+    def test_tool_call_without_the_turn_nonce_is_dropped(self):
+        tools = [{"type": "function", "function": {"name": "skills_list", "description": "x",
+                                                   "parameters": {"type": "object", "properties": {}}}}]
+        completion = self.client.chat.completions.create(
+            model="gemini-4-neon", messages=[{"role": "user", "content": "NO_NONCE"}], tools=tools, timeout=60)
+        self.assertFalse(completion.choices[0].message.tool_calls)
+        self.assertEqual(completion.choices[0].finish_reason, "stop")
 
     def test_tool_call_bridge(self):
         tools = [{"type": "function", "function": {"name": "skills_list", "description": "x",
