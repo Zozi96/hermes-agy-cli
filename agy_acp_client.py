@@ -64,8 +64,10 @@ DEFAULT_MAX_PROMPT_BYTES = 160_000
 _MIN_PROMPT_BYTES = 2_048
 _PART_HEADER_RESERVE = 400
 # Long enough to outlast a build or test run between tool rounds: a parked child that expires
-# costs the next round a fresh session and a full resend, often split into parts.
-_IDLE_SECONDS = 300.0
+# costs the next round a fresh session and a full resend, often split into parts. Hermes runs a
+# foreground command for up to 600 s and one batch can chain several, so 300 s expired right as
+# 300 s test runs ended. ``HERMES_AGY_ACP_IDLE_SECONDS`` overrides.
+_IDLE_SECONDS = 1800.0
 _REUSE_OFF = {"0", "false", "no", "off"}
 _SECRET_NAME = re.compile(r"(?i)(api[_-]?key|token|secret|password|passwd|credential|private[_-]?key)")
 _ANSI_ESCAPE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
@@ -127,6 +129,17 @@ _TURN: contextvars.ContextVar[_Turn | None] = contextvars.ContextVar("agy_cli_tu
 
 def reuse_enabled() -> bool:
     return os.getenv("HERMES_AGY_ACP_REUSE", "").strip().lower() not in _REUSE_OFF
+
+
+def idle_seconds() -> float:
+    """How long a parked session waits for the next tool round; ``HERMES_AGY_ACP_IDLE_SECONDS`` overrides."""
+    raw = os.environ.get("HERMES_AGY_ACP_IDLE_SECONDS", "").strip()
+    try:
+        value = float(raw) if raw else _IDLE_SECONDS
+    except ValueError:
+        return _IDLE_SECONDS
+    # Capped like the round timer: a huge wait overflows threading and the child would never expire.
+    return min(value, 86_400.0) if math.isfinite(value) and value > 0 else _IDLE_SECONDS
 
 
 # ── pure helpers ──────────────────────────────────────────────────────────
@@ -906,7 +919,7 @@ class AgyACPClient(ACPClient):
                         channel.timer = None
                     self._close_channel(channel)
 
-                timer = threading.Timer(_IDLE_SECONDS, expire_idle)
+                timer = threading.Timer(idle_seconds(), expire_idle)
                 timer.daemon = True
                 channel.timer = timer
                 self._idle = channel
@@ -1096,6 +1109,12 @@ class AgyACPClient(ACPClient):
                     logger.warning("%s part %d of %d was not ACKed (reply: %.120s); "
                                    "the answer may be based on an incomplete request.",
                                    self.label, index, len(parts), "".join(ack_text))
+            # Hermes is told only the last part's prompt (see _merge_part_usage), so log what the
+            # ACK parts consumed: otherwise a full resend's real cost never shows up anywhere.
+            ack_usages = [usage for usage in usages if isinstance(usage, dict)]
+            if ack_usages:
+                logger.info("%s %d ACK part(s) used %d prompt tokens that Hermes' usage does not count",
+                            self.label, len(ack_usages), sum(_prompt_tokens(usage) for usage in ack_usages))
             if timing_enabled() and usages:
                 logger.info("%s timing ack_parts=%d %.3fs", self.label, len(usages), time.perf_counter() - ack_started)
             final = parts[-1] if len(parts) == 1 else _part_header(len(parts), len(parts)) + parts[-1]

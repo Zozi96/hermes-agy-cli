@@ -184,6 +184,21 @@ class PureHelpers(unittest.TestCase):
         self.assertEqual(m._merge_part_usage([None, "bad"]), {})
         self.assertEqual(m._merge_part_usage([{"inputTokens": True, "outputTokens": float("inf")}]), {})
 
+    def test_idle_seconds_outlasts_long_tools_and_honours_the_override(self):
+        saved = os.environ.pop("HERMES_AGY_ACP_IDLE_SECONDS", None)
+        try:
+            # Above Hermes' 600 s foreground terminal cap, so a test run between rounds keeps the session.
+            self.assertGreater(m.idle_seconds(), 600)
+            for raw, expected in (("900", 900.0), (" 45.5 ", 45.5), ("0", m._IDLE_SECONDS),
+                                  ("-1", m._IDLE_SECONDS), ("nan", m._IDLE_SECONDS), ("inf", m._IDLE_SECONDS),
+                                  ("soon", m._IDLE_SECONDS), ("", m._IDLE_SECONDS), ("1e300", 86_400.0)):
+                with self.subTest(raw=raw):
+                    os.environ["HERMES_AGY_ACP_IDLE_SECONDS"] = raw
+                    self.assertEqual(m.idle_seconds(), expected)
+        finally:
+            os.environ.pop("HERMES_AGY_ACP_IDLE_SECONDS", None) if saved is None \
+                else os.environ.__setitem__("HERMES_AGY_ACP_IDLE_SECONDS", saved)
+
     def test_usage_counts_cached_tokens_as_prompt(self):
         # Numbers from a live agy 1.5.32 turn: inputTokens is only the uncached part of the prompt.
         usage = m._usage({"inputTokens": 2144, "outputTokens": 19, "cachedReadTokens": 58366,
@@ -202,11 +217,12 @@ class AgainstFakeAgent(unittest.TestCase):
                                                  "FAKE_AGY_MAX_BYTES", "FAKE_AGY_PROMPT_LOG", "FAKE_AGY_MODE",
                                                  "HERMES_AGY_ACP_MAX_PROMPT_BYTES", "FAKE_AGY_STREAM_SENTINEL", "FAKE_AGY_TARGET",
                                                  "HERMES_AGY_ACP_REUSE", "FAKE_AGY_NO_HIGH_AFTER_MODEL",
-                                                 "FAKE_AGY_NO_LEVELS_AFTER_MODEL")}
+                                                 "FAKE_AGY_NO_LEVELS_AFTER_MODEL", "HERMES_AGY_ACP_IDLE_SECONDS")}
         os.environ["OPENAI_API_KEY"] = "sk-test-not-real"
         os.environ["FAKE_AGY_CHILD_PIDFILE"] = self.pidfile
         os.environ.pop("FAKE_AGY_HANG", None)
         os.environ.pop("HERMES_AGY_ACP_REUSE", None)
+        os.environ.pop("HERMES_AGY_ACP_IDLE_SECONDS", None)
         os.environ.pop("FAKE_AGY_NO_HIGH_AFTER_MODEL", None)
         os.environ.pop("FAKE_AGY_NO_LEVELS_AFTER_MODEL", None)
         self.client = m.AgyACPClient(command=sys.executable, args=[FAKE], acp_cwd=self.tmp)
@@ -587,6 +603,23 @@ class AgainstFakeAgent(unittest.TestCase):
         prompts = [json.loads(line) for line in Path(log).read_text(encoding="utf-8").splitlines()]
         self.assertGreater(len(prompts), 2)
 
+    def test_long_prompt_logs_the_ack_prompt_tokens_hermes_does_not_count(self):
+        log = os.path.join(self.tmp, "prompts.jsonl")
+        os.environ.update(FAKE_AGY_MAX_BYTES="1200", FAKE_AGY_PROMPT_LOG=log, HERMES_AGY_ACP_MAX_PROMPT_BYTES="2048")
+        body = "START\n" + ("ack usage filler line\n" * 180) + "END"
+        with self.assertLogs(m.logger.name, level="INFO") as captured:
+            completion = self.client.chat.completions.create(
+                model="gemini-4-neon", messages=[{"role": "user", "content": body}], timeout=60)
+        prompts = Path(log).read_text(encoding="utf-8").splitlines()
+        acks = len(prompts) - 1
+        self.assertGreater(acks, 0)
+        # The fake's context grows 100 tokens per prompt, so ACK part t carried a 100 * t prompt.
+        expected = sum(100 * turn for turn in range(1, acks + 1))
+        self.assertIn(f"{acks} ACK part(s) used {expected} prompt tokens that Hermes' usage does not count",
+                      "\n".join(captured.output))
+        # Hermes itself still sees only the final part's prompt.
+        self.assertEqual(completion.usage.prompt_tokens, 100 * (acks + 1))
+
     def test_helper_processes_die_with_the_turn(self):
         self._ask(model="gemini-4-neon")
         helper = int(Path(self.pidfile).read_text())
@@ -760,6 +793,18 @@ class AgainstFakeAgent(unittest.TestCase):
                 time.sleep(0.05)
             self.assertIsNone(self.client._idle)
             self.assertTrue(_wait_dead(helper), f"helper {helper} survived idle expiry")
+
+    def test_idle_seconds_env_sets_the_parked_child_ttl(self):
+        os.environ["HERMES_AGY_ACP_IDLE_SECONDS"] = "0.2"
+        first = self.client.chat.completions.create(
+            model="gemini-4-neon", messages=[{"role": "user", "content": "CALL_TOOL"}],
+            tools=self._tools(), timeout=60, agy_session_scope="scope")
+        self.assertTrue(first.choices[0].message.tool_calls)
+        self.assertIsNotNone(self.client._idle)
+        deadline = time.monotonic() + 4
+        while self.client._idle is not None and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertIsNone(self.client._idle)
 
     def test_cancel_and_close_drain_a_parked_child_and_helper(self):
         for action in ("cancel", "close"):
