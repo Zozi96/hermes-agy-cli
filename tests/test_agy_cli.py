@@ -201,12 +201,14 @@ class AgainstFakeAgent(unittest.TestCase):
         self._env = {k: os.environ.get(k) for k in ("OPENAI_API_KEY", "FAKE_AGY_CHILD_PIDFILE", "FAKE_AGY_HANG",
                                                  "FAKE_AGY_MAX_BYTES", "FAKE_AGY_PROMPT_LOG", "FAKE_AGY_MODE",
                                                  "HERMES_AGY_ACP_MAX_PROMPT_BYTES", "FAKE_AGY_STREAM_SENTINEL", "FAKE_AGY_TARGET",
-                                                 "HERMES_AGY_ACP_REUSE", "FAKE_AGY_NO_HIGH_AFTER_MODEL")}
+                                                 "HERMES_AGY_ACP_REUSE", "FAKE_AGY_NO_HIGH_AFTER_MODEL",
+                                                 "FAKE_AGY_NO_LEVELS_AFTER_MODEL")}
         os.environ["OPENAI_API_KEY"] = "sk-test-not-real"
         os.environ["FAKE_AGY_CHILD_PIDFILE"] = self.pidfile
         os.environ.pop("FAKE_AGY_HANG", None)
         os.environ.pop("HERMES_AGY_ACP_REUSE", None)
         os.environ.pop("FAKE_AGY_NO_HIGH_AFTER_MODEL", None)
+        os.environ.pop("FAKE_AGY_NO_LEVELS_AFTER_MODEL", None)
         self.client = m.AgyACPClient(command=sys.executable, args=[FAKE], acp_cwd=self.tmp)
 
     def tearDown(self):
@@ -906,6 +908,23 @@ class AgainstFakeAgent(unittest.TestCase):
             tools=self._tools(), timeout=60, agy_session_scope="scope")
         self.assertTrue(completion.choices[0].message.tool_calls)
         self.assertIsNone(self.client._idle)
+
+    def test_model_without_thought_levels_still_reuses_the_session(self):
+        # The Orchestrator models offer no thought_level, while Hermes still asks for an effort:
+        # that must not count as a failed setup, or tool loops on those models never reuse.
+        os.environ["FAKE_AGY_NO_LEVELS_AFTER_MODEL"] = "1"
+        log = Path(self.tmp) / "prompts.jsonl"
+        os.environ["FAKE_AGY_PROMPT_LOG"] = str(log)
+        user = {"role": "user", "content": "CALL_TOOL"}
+        kwargs = {"model": "gemini-4-carbon", "reasoning_effort": "high", "tools": self._tools(),
+                  "timeout": 60, "agy_session_scope": "scope"}
+        first = self.client.chat.completions.create(messages=[user], **kwargs)
+        self.assertIsNotNone(self.client._idle)
+        tool = {"role": "tool", "tool_call_id": first.choices[0].message.tool_calls[0].id, "content": "result"}
+        self.client.chat.completions.create(messages=[user, self._assistant_row(first), tool], **kwargs)
+        prompts = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(len(prompts), 2)
+        self.assertIn("Continue the same Hermes request using only these new tool results", prompts[1])
 
     def test_model_selection_refreshes_effort_vocabulary_before_setting_it(self):
         os.environ["FAKE_AGY_NO_HIGH_AFTER_MODEL"] = "1"

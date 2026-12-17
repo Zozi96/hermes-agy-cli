@@ -1016,8 +1016,10 @@ class AgyACPClient(ACPClient):
                         logger.warning("%s thought_level %r failed; using the session default: %s", self.label, effort, exc)
                         turn.setup_ok = False
                 elif effort:
+                    # Not a setup failure: a model without that level (the Orchestrator models offer
+                    # none) runs at its own default in every fresh session too, so a parked session
+                    # stays equivalent and may be reused. Only a failed RPC leaves the state unknown.
                     logger.warning("%s does not offer thought_level %r; using the session default.", self.label, effort)
-                    turn.setup_ok = False
                 # Pin the session mode to "default" (ask-before-edits) whenever agy offers it:
                 # the mode is the only mechanical brake on agy's native tools — in "accept-edits"
                 # they edit without asking anyone — and the session would otherwise inherit

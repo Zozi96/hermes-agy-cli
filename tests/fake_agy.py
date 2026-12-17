@@ -59,11 +59,12 @@ def request(method, params, request_id):
 
 
 def options():
+    levels = [{"id": "thought_level", "category": "thought_level", "type": "select",
+               "currentValue": state["thought_level"], "options": [{"value": v, "name": v} for v in state["levels"]]}]
     return [
         {"id": "model", "category": "model", "type": "select", "currentValue": state["model"],
          "options": [{"value": v, "name": v} for v in ("gemini-4-neon", "gemini-4-carbon", "claude-opus-5-5")]},
-        {"id": "thought_level", "category": "thought_level", "type": "select", "currentValue": state["thought_level"],
-         "options": [{"value": v, "name": v} for v in state["levels"]]},
+        *(levels if state["levels"] else []),  # the Orchestrator models offer no thought_level at all
         {"id": "mode", "category": "mode", "type": "select", "currentValue": state["mode"],
          "options": [{"value": v, "name": v} for v in ("default", "accept-edits", "plan")]},
     ]
@@ -116,6 +117,8 @@ for line in sys.stdin:
             state["levels"] = ["low", "medium", "xhigh"]
             if state["thought_level"] == "high":
                 state["thought_level"] = "medium"
+        if config_id == "model" and os.environ.get("FAKE_AGY_NO_LEVELS_AFTER_MODEL") == "1":
+            state["levels"] = []
         send({"jsonrpc": "2.0", "id": mid, "result": {"configOptions": options()}})
     elif method == "session/prompt":
         state["prompts"] += 1
