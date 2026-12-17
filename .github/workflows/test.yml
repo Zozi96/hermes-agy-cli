@@ -30,9 +30,16 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          # Hermes supports 3.14 only: its dependency pins carry
+          # python_version >= '3.14' markers, so on an older interpreter pip
+          # installs none of them and the suite silently skips every test.
+          python-version: "3.14"
       - name: Install Hermes from source
         run: pip install -e ./hermes-src
+      - name: Verify Hermes imports (a silent skip must fail the run)
+        env:
+          HERMES_AGENT_SRC: ${{ github.workspace }}/hermes-src
+        run: python -c "import sys; sys.path.insert(0, r'${{ github.workspace }}/hermes-src'); import agent.acp_client; print('hermes import ok')"
       - name: Run the plugin test suite
         working-directory: plugin
         env:
