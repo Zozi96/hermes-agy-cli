@@ -183,9 +183,174 @@ class PureHelpers(unittest.TestCase):
         self.assertEqual(fallback["cachedReadTokens"], 100)
         self.assertEqual(fallback["outputTokens"], 21)
         self.assertEqual(fallback["totalTokens"], 341)  # (210 + 100 + 10) prompt + 21 output
+        # Final part omitting inputTokens (e.g. 100% cachedReadTokens) still supplies prompt usage.
+        cached_only = m._merge_part_usage([
+            {"inputTokens": 100, "outputTokens": 5},
+            {"cachedReadTokens": 250, "outputTokens": 10},
+        ])
+        self.assertEqual(cached_only, {"cachedReadTokens": 250, "outputTokens": 15, "totalTokens": 265})
         # Bools and non-finite numbers are ignored; empty input returns {}.
         self.assertEqual(m._merge_part_usage([None, "bad"]), {})
         self.assertEqual(m._merge_part_usage([{"inputTokens": True, "outputTokens": float("inf")}]), {})
+
+    def test_extract_tool_calls_preserves_embedded_close_tags_nested_braces_and_prose(self):
+        open_tag = "<" + "tool_call>"
+        close_tag = "</" + "tool_call>"
+        call1 = {"id": "c1", "type": "function",
+                 "function": {"name": "patch", "arguments": {"old_string": "{}" + close_tag, "new_string": "ok"}}}
+        call2 = {"id": "c2", "type": "function", "function": {"name": "skills_list", "arguments": {}}}
+        wire = open_tag + json.dumps(call1) + close_tag + "\n" + open_tag + json.dumps(call2) + close_tag
+        calls, cleaned, malformed = m._extract_tool_calls(wire)
+        self.assertEqual(malformed, 0)
+        self.assertEqual(cleaned, "")
+        self.assertEqual([c.id for c in calls], ["c1", "c2"])
+        self.assertEqual(json.loads(calls[0].function.arguments)["old_string"], "{}" + close_tag)
+
+        bare = json.dumps({"id": "b1", "type": "function",
+                           "function": {"name": "execute_code", "arguments": json.dumps({"code": "x = {'a': {1: 2}}"})}})
+        b_calls, b_cleaned, b_malformed = m._extract_tool_calls(bare)
+        self.assertEqual((b_malformed, b_cleaned, len(b_calls)), (0, "", 1))
+        self.assertEqual(json.loads(b_calls[0].function.arguments)["code"], "x = {'a': {1: 2}}")
+
+        prose = f"El plugin usa `{open_tag}` y ejemplo `{open_tag}{{...}}{close_tag}` sin truncar."
+        p_calls, p_cleaned, p_malformed = m._extract_tool_calls(prose)
+        self.assertEqual((p_calls, p_cleaned, p_malformed), ([], prose, 0))
+        self.assertEqual(m._strip_unfinished_tool_markup(prose), prose)
+
+        for field in ("content", "reasoning_content"):
+            events = []
+            parts = m._LiveParts(events.append, field)
+            for chunk in ("Usa `", open_tag[:5], open_tag[5:] + "` y ", open_tag + "{...}" + close_tag, " ok"):
+                parts.append(chunk)
+            parts.flush_pending()
+            self.assertEqual(list(parts), [])
+            self.assertEqual("".join(text for _, text in events),
+                             f"Usa `{open_tag}` y {open_tag}{{...}}{close_tag} ok")
+
+        eof_events = []
+        eof_tag = m._LiveParts(eof_events.append, "content")
+        eof_tag.append("Etiqueta " + open_tag)
+        eof_tag.flush_pending()
+        self.assertFalse(eof_tag.dropped_pending)
+        self.assertEqual("".join(text for _, text in eof_events), "Etiqueta " + open_tag)
+        self.assertEqual(m._strip_unfinished_tool_markup("Etiqueta " + open_tag), "Etiqueta " + open_tag)
+        self.assertEqual(m._strip_unfinished_tool_markup("Etiqueta " + open_tag[:6]), "Etiqueta")
+
+        brace_events = []
+        eof_brace = m._LiveParts(brace_events.append, "content")
+        eof_brace.append("Before " + open_tag + "{")
+        eof_brace.flush_pending()
+        self.assertTrue(eof_brace.dropped_pending)
+        self.assertEqual(brace_events, [("content", "Before ")])
+
+        # Trailing junk after JSON inside XML is consumed cleanly without leaking junk or closing tag.
+        junk_wire = f"Before {open_tag}{{\"a\":1}} junk{close_tag} After"
+        j_calls, j_cleaned, j_mal = m._extract_tool_calls(junk_wire)
+        self.assertEqual((j_calls, j_cleaned, j_mal), ([], "Before\nAfter", 1))
+
+        # Unclosed broken XML stops at the next opener instead of swallowing a following valid call.
+        broken_then_good = open_tag + '{"broken" ' + open_tag + json.dumps(call2) + close_tag
+        bg_calls, bg_cleaned, bg_mal = m._extract_tool_calls(broken_then_good)
+        self.assertEqual(([c.id for c in bg_calls], bg_cleaned, bg_mal), (["c2"], "", 1))
+
+        # Non-OpenAI Qwen-shape tool call inside XML is treated as malformed and stripped.
+        qwen_wire = open_tag + json.dumps({"name": "skills_list", "arguments": {}}) + close_tag
+        q_calls, q_cleaned, q_mal = m._extract_tool_calls(qwen_wire)
+        self.assertEqual((q_calls, q_cleaned, q_mal), ([], "", 1))
+
+        # Non-tool XML JSON containing a nested OpenAI-shape dict never triggers bare fallback.
+        nested_non_tool = open_tag + json.dumps({"note": json.loads(bare)}) + close_tag
+        n_calls, n_cleaned, n_mal = m._extract_tool_calls(nested_non_tool)
+        self.assertEqual((n_calls, n_cleaned, n_mal), ([], nested_non_tool, 0))
+        self.assertEqual(m._strip_unfinished_tool_markup(nested_non_tool), nested_non_tool)
+
+        # Bare fallback requires string arguments (matching prompt contract) and sanitizes multiline ids.
+        bare_dict_args = json.dumps({"id": "b2", "type": "function",
+                                     "function": {"name": "skills_list", "arguments": {}}})
+        bd_calls, bd_cleaned, bd_mal = m._extract_tool_calls(bare_dict_args)
+        self.assertEqual((bd_calls, bd_cleaned, bd_mal), ([], "", 1))
+
+        bad_id_call = {"id": "bad\nid", "type": "function",
+                       "function": {"name": "skills_list", "arguments": {}}}
+        id_calls, _, id_mal = m._extract_tool_calls(open_tag + json.dumps(bad_id_call) + close_tag)
+        self.assertEqual((id_mal, [c.id for c in id_calls]), (0, ["acp_call_1"]))
+
+        # Prose mentioning an XML opener with non-JSON braces and NO closing tag stays intact in all paths.
+        no_close_prose = f"Start with `{open_tag}{{...}}` and explain the rest cleanly."
+        nc_calls, nc_cleaned, nc_mal, nc_stripped = m._extract_and_clean_tool_calls(no_close_prose)
+        self.assertEqual((nc_calls, nc_cleaned, nc_mal, nc_stripped), ([], no_close_prose, 0, False))
+        self.assertEqual(m._strip_unfinished_tool_markup(no_close_prose), no_close_prose)
+        nc_events = []
+        nc_parts = m._LiveParts(nc_events.append, "content")
+        nc_parts.append(no_close_prose)
+        nc_parts.flush_pending()
+        self.assertFalse(nc_parts.dropped_pending)
+        self.assertEqual("".join(t for _, t in nc_events), no_close_prose)
+
+        # Removing a valid or malformed XML block never splices surrounding halves into a bare tool call.
+        half_a = '{"id":"s1","type":"function",'
+        half_b = '"function":{"name":"skills_list","arguments":"{}"}}'
+        spliced = f"{half_a}{open_tag}{{\"broken\"{close_tag}{half_b}"
+        self.assertEqual(m._strip_unfinished_tool_markup(spliced), f"{half_a}\n{half_b}")
+        spliced_valid = f"{half_a}{open_tag}{json.dumps(call2)}{close_tag}{half_b}"
+        sv_calls, sv_cleaned, sv_mal, sv_stripped = m._extract_and_clean_tool_calls(spliced_valid)
+        self.assertEqual(([c.id for c in sv_calls], sv_cleaned, sv_mal, sv_stripped),
+                         (["c2"], f"{half_a}\n{half_b}", 0, False))
+
+        # Deeply nested JSON arguments failing json.dumps with RecursionError degrade to malformed, not crash.
+        deep_call = {"id": "deep1", "type": "function", "function": {"name": "skills_list", "arguments": {"k": 1}}}
+        deep_wire = open_tag + json.dumps(deep_call) + close_tag
+        with mock.patch.object(m.json, "dumps", side_effect=RecursionError("max depth")):
+            d_calls, d_cleaned, d_mal, _ = m._extract_and_clean_tool_calls(deep_wire)
+        self.assertEqual((d_calls, d_cleaned, d_mal), ([], "", 1))
+
+        # O(N) scanning under repeated openers, repeated unclosed broken XML, and 1-char streaming spaces.
+        repeated = (open_tag + "x") * 10_000
+        r_calls, r_cleaned, r_mal = m._extract_tool_calls(repeated)
+        self.assertEqual((r_calls, r_mal, len(r_cleaned)), ([], 0, len(repeated)))
+        unclosed_burst = (open_tag + "{}") * 10_000
+        t0 = time.perf_counter()
+        u_calls, u_cleaned, u_mal, _ = m._extract_and_clean_tool_calls(unclosed_burst)
+        self.assertLess(time.perf_counter() - t0, 2.0)
+        self.assertEqual((u_calls, u_cleaned, u_mal), ([], "", 10_000))
+        ws_events = []
+        ws_parts = m._LiveParts(ws_events.append, "content")
+        ws_parts.append(open_tag + "{")
+        for _ in range(m._MAX_PENDING_WS + 20):
+            ws_parts.append(" ")
+        self.assertEqual(ws_parts.pending, "")
+        ws_parts.flush_pending()
+        self.assertFalse(ws_parts.dropped_pending)
+        self.assertEqual("".join(t for _, t in ws_events), open_tag + "{" + " " * (m._MAX_PENDING_WS + 20))
+
+    def test_auto_close_stream_closes_on_eof_and_handles_concurrent_close(self):
+        class _FakeStream:
+            def __init__(self, lines, *, raise_on_close=None):
+                self._lines = list(lines)
+                self.closed = 0
+                self._raise_on_close = raise_on_close
+
+            def __iter__(self):
+                for line in self._lines:
+                    yield line
+
+            def close(self):
+                self.closed += 1
+                if self._raise_on_close is not None:
+                    raise self._raise_on_close
+
+        normal = _FakeStream(["a\n", "b\n"])
+        wrapped = m._AutoCloseStream(normal)
+        self.assertEqual(list(wrapped), ["a\n", "b\n"])
+        self.assertEqual(normal.closed, 1)
+        wrapped.close()
+        self.assertEqual(normal.closed, 2)
+
+        racy = _FakeStream(["x\n"], raise_on_close=RuntimeError("reentrant close"))
+        racy_wrapped = m._AutoCloseStream(racy)
+        self.assertEqual(list(racy_wrapped), ["x\n"])
+        racy_wrapped.close()
+        self.assertEqual(racy.closed, 2)
 
     def test_idle_seconds_outlasts_long_tools_and_honours_the_override(self):
         saved = os.environ.pop("HERMES_AGY_ACP_IDLE_SECONDS", None)
@@ -864,7 +1029,11 @@ class AgainstFakeAgent(unittest.TestCase):
                 self.assertTrue(parked.choices[0].message.tool_calls)
                 self.assertIsNotNone(self.client._idle)
                 deadline = time.monotonic() + 4
-                while self.client._idle is not None and time.monotonic() < deadline:
+                while time.monotonic() < deadline:
+                    with self.client._active_process_lock:
+                        done = self.client._idle is None and len(self.client._active_processes) <= 1
+                    if done:
+                        break
                     time.sleep(0.05)
                 self.assertIsNone(self.client._idle)
             with self.client._active_process_lock:
@@ -1045,6 +1214,197 @@ class AgainstFakeAgent(unittest.TestCase):
         self.assertEqual((state["model"], state["thought_level"]), ("gemini-4-carbon", "medium"))
         self.assertEqual(state["failed_thought_level"], 0)
 
+    def test_arguments_containing_close_tag_and_bare_nested_braces_survive(self):
+        close_tag = "</" + "tool_call>"
+        tools = [
+            {"type": "function", "function": {"name": "patch", "description": "edit"}},
+            {"type": "function", "function": {"name": "skills_list", "description": "list"}},
+            {"type": "function", "function": {"name": "execute_code", "description": "run"}},
+        ]
+        for stream in (False, True):
+            with self.subTest(case="close_tag", stream=stream):
+                res = self.client.chat.completions.create(
+                    model="gemini-4-neon", messages=[{"role": "user", "content": "ARG_WITH_CLOSE_TAG"}],
+                    tools=tools, stream=stream, timeout=60)
+                if stream:
+                    chunks = list(res)
+                    text = "".join((c.choices[0].delta.content or "") for c in chunks if c.choices)
+                    final = next(c for c in chunks if c.choices and c.choices[0].finish_reason)
+                    calls = final.choices[0].delta.tool_calls
+                    finish = final.choices[0].finish_reason
+                else:
+                    text = res.choices[0].message.content or ""
+                    calls = res.choices[0].message.tool_calls
+                    finish = res.choices[0].finish_reason
+                self.assertEqual(text, "")
+                self.assertEqual(finish, "tool_calls")
+                self.assertEqual([(c.id, c.function.name) for c in calls],
+                                 [("close_1", "patch"), ("close_2", "skills_list")])
+                self.assertEqual(json.loads(calls[0].function.arguments)["old_string"], "{}" + close_tag + " tail")
+            with self.subTest(case="bare_nested", stream=stream):
+                res = self.client.chat.completions.create(
+                    model="gemini-4-neon", messages=[{"role": "user", "content": "BARE_NESTED_BRACES"}],
+                    tools=tools, stream=stream, timeout=60)
+                if stream:
+                    chunks = list(res)
+                    text = "".join((c.choices[0].delta.content or "") for c in chunks if c.choices)
+                    final = next(c for c in chunks if c.choices and c.choices[0].finish_reason)
+                    calls = final.choices[0].delta.tool_calls
+                else:
+                    text = res.choices[0].message.content or ""
+                    calls = res.choices[0].message.tool_calls
+                self.assertEqual(text, "")
+                self.assertEqual([(c.id, c.function.name) for c in calls], [("bare_nested_1", "execute_code")])
+                self.assertEqual(json.loads(calls[0].function.arguments)["code"], "d = {'a': {'b': 1}}")
+
+    def test_prose_and_reasoning_mentioning_xml_tool_tag_are_not_truncated(self):
+        open_tag = "<" + "tool_call>"
+        close_tag = "</" + "tool_call>"
+        expected_content = f"El plugin usa `{open_tag}` y ejemplo `{open_tag}{{...}}{close_tag}` sin truncar."
+        expected_reasoning = f"Thinking about {open_tag} usage in prose."
+        for stream in (False, True):
+            with self.subTest(stream=stream):
+                res = self.client.chat.completions.create(
+                    model="gemini-4-neon", messages=[{"role": "user", "content": "PROSE_WITH_XML_TAG"}],
+                    tools=self._tools(), stream=stream, timeout=60)
+                if stream:
+                    chunks = list(res)
+                    content = "".join((c.choices[0].delta.content or "") for c in chunks if c.choices)
+                    reasoning = "".join((c.choices[0].delta.reasoning_content or "") for c in chunks if c.choices)
+                else:
+                    content = res.choices[0].message.content or ""
+                    reasoning = res.choices[0].message.reasoning_content or ""
+                self.assertEqual(content, expected_content)
+                self.assertEqual(reasoning, expected_reasoning)
+
+    def test_dropped_malformed_and_empty_replies_warn_and_never_park(self):
+        with self.assertLogs(m.logger, level="WARNING") as logs:
+            completion = self.client.chat.completions.create(
+                model="gemini-4-neon", messages=[{"role": "user", "content": "PARTIAL_VALID_PLUS_MALFORMED"}],
+                tools=self._tools(), timeout=60, agy_session_scope="bad-proto")
+        self.assertEqual([c.id for c in completion.choices[0].message.tool_calls], ["good_1"])
+        self.assertFalse(completion.choices[0].message.content)
+        self.assertIsNone(self.client._idle, "malformed block must prevent parking")
+        self.assertTrue(any("malformed tool call" in line for line in logs.output))
+
+        with self.assertLogs(m.logger, level="WARNING") as nonce_logs:
+            self.client.chat.completions.create(
+                model="gemini-4-neon", messages=[{"role": "user", "content": "NO_NONCE"}],
+                tools=self._tools(), timeout=60, agy_session_scope="bad-nonce")
+        self.assertIsNone(self.client._idle)
+        self.assertTrue(any("missing_or_mismatched_nonce" in line for line in nonce_logs.output))
+
+        empty = self.client.chat.completions.create(
+            model="gemini-4-neon", messages=[{"role": "user", "content": "EMPTY_REPLY"}],
+            tools=self._tools(), timeout=60, agy_session_scope="empty-reply")
+        self.assertFalse(empty.choices[0].message.content)
+        self.assertFalse(empty.choices[0].message.tool_calls)
+        self.assertIsNone(self.client._idle, "empty reply must not park a mismatched continuation")
+
+        with self.assertLogs(m.logger, level="WARNING") as stream_logs:
+            chunks = list(self.client.chat.completions.create(
+                model="gemini-4-neon", messages=[{"role": "user", "content": "TRUNCATED_PREFIX_STREAM"}],
+                tools=self._tools(), stream=True, timeout=60, agy_session_scope="trunc-stream"))
+        streamed = "".join((c.choices[0].delta.content or "") for c in chunks if c.choices)
+        self.assertEqual(streamed, "OK ")
+        self.assertIsNone(self.client._idle, "dropped streaming prefix must prevent parking")
+        self.assertTrue(any("unfinished tool call markup" in line for line in stream_logs.output))
+
+        with self.assertLogs(m.logger, level="WARNING") as stream_mal_logs:
+            chunks = list(self.client.chat.completions.create(
+                model="gemini-4-neon", messages=[{"role": "user", "content": "PARTIAL_VALID_PLUS_MALFORMED"}],
+                tools=self._tools(), stream=True, timeout=60, agy_session_scope="mal-stream"))
+        stream_calls = [tc for c in chunks if c.choices for tc in (c.choices[0].delta.tool_calls or [])]
+        self.assertEqual([tc.id for tc in stream_calls], ["good_1"])
+        self.assertIsNone(self.client._idle, "streamed malformed block must prevent parking")
+        self.assertTrue(any("malformed tool call" in line for line in stream_mal_logs.output))
+
+        import agent.acp_client as base_acp
+        seen_base_inputs: list[str] = []
+        orig_extract = base_acp._extract_tool_calls_from_text
+
+        def _spy_extract(text: str):
+            seen_base_inputs.append(text)
+            return orig_extract(text)
+
+        with mock.patch.object(base_acp, "_extract_tool_calls_from_text", side_effect=_spy_extract):
+            self.client.chat.completions.create(
+                model="gemini-4-neon", messages=[{"role": "user", "content": "CALL_TOOL"}],
+                tools=self._tools(), timeout=60)
+        self.assertEqual(seen_base_inputs, [""], "_complete must not double-parse raw_text in ACPClient")
+
+        # Direct _run_prompt callers (owned_parse=False) still receive the raw text.
+        direct_text, _ = self.client._run_prompt("hello", timeout_seconds=60, model="gemini-4-neon")
+        self.assertTrue(direct_text)
+
+    def test_spawn_closes_pipes_on_missing_pipe_or_early_cancel(self):
+        class _Pipe:
+            def __init__(self):
+                self.closed = 0
+
+            def close(self):
+                self.closed += 1
+
+        class _Proc:
+            def __init__(self, stdin, stdout, stderr, pid):
+                self.stdin, self.stdout, self.stderr, self.pid = stdin, stdout, stderr, pid
+
+            def poll(self):
+                return 0
+
+        # Missing stdout triggers termination and closes exposed stdin/stderr.
+        stdin_p, stderr_p = _Pipe(), _Pipe()
+        bad_proc = _Proc(stdin_p, None, stderr_p, 999999)
+        with mock.patch.object(m.subprocess, "Popen", return_value=bad_proc), \
+                mock.patch.object(self.client, "_terminate_process") as term:
+            with self.assertRaises(RuntimeError):
+                self.client._spawn()
+        term.assert_called_once_with(bad_proc)
+        self.assertEqual((stdin_p.closed, stderr_p.closed), (1, 1))
+
+        # Cancel during spawn closes all pipes even if _release_process raises.
+        p_in, p_out, p_err = _Pipe(), _Pipe(), _Pipe()
+        cancel_proc = _Proc(p_in, p_out, p_err, 999998)
+        turn = m._Turn()
+
+        def _popen_and_cancel(*_args, **_kwargs):
+            turn.stopped = True
+            return cancel_proc
+
+        token = m._TURN.set(turn)
+        try:
+            with mock.patch.object(m.subprocess, "Popen", side_effect=_popen_and_cancel), \
+                    mock.patch.object(self.client, "_release_process", side_effect=OSError("boom")):
+                with self.assertRaises(OSError):
+                    self.client._spawn()
+        finally:
+            self.client._active_processes.discard(cancel_proc)
+            m._TURN.reset(token)
+        self.assertEqual((p_in.closed, p_out.closed, p_err.closed), (1, 1, 1))
+
+    def test_turn_one_overrides_ide_formatting_and_reused_header_stays_compact(self):
+        log = Path(self.tmp) / "prompts.jsonl"
+        os.environ["FAKE_AGY_PROMPT_LOG"] = str(log)
+        tools = [
+            {"type": "function", "function": {"name": "skills_list", "description": "x"}},
+            {"type": "function", "function": {"name": "clarify", "description": "ask"}},
+        ]
+        user = {"role": "user", "content": "CALL_TOOL"}
+        kwargs = {"model": "gemini-4-neon", "tools": tools, "timeout": 60, "agy_session_scope": "compact"}
+        first = self.client.chat.completions.create(messages=[user], **kwargs)
+        assistant = self._assistant_row(first)
+        tool = {"role": "tool", "tool_call_id": first.choices[0].message.tool_calls[0].id, "content": "done"}
+        self.client.chat.completions.create(messages=[user, assistant, tool], **kwargs)
+        p0, p1 = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+        self.assertIn("do not create file:// markdown links", p0)
+        self.assertIn("call Hermes clarify, not a text menu", p0)
+        self.assertIn("do not create file:// markdown links", m._HERMES_FORMAT_OVERRIDE)
+        self.assertIn("file://", m._BRIDGE_AGENT_MD)
+        self.assertNotIn("call Hermes clarify, not a text menu", p1)
+        self.assertNotIn("do not create file:// markdown links", p1)
+        self.assertNotIn("Use only the listed Hermes tools", p1)
+        self.assertRegex(p1, r'"_agy_nonce":\s*"[0-9a-f]+"')
+
     @staticmethod
     def _capture(fn):
         try:
@@ -1082,8 +1442,9 @@ class AccountUsageAndStreamingDecision(unittest.TestCase):
         payload = self.usage_payload()
         run_result = SimpleNamespace(stdout=json.dumps(payload))
         with mock.patch.object(m.shutil, "which", return_value="/synthetic/agy.cmd"), \
-                mock.patch.object(m.subprocess, "run", return_value=run_result):
+                mock.patch.object(m.subprocess, "run", return_value=run_result) as direct_run:
             snapshot = m.fetch_agy_usage("agy-cli")
+        self.assertGreaterEqual(direct_run.call_args.kwargs.get("timeout", 0), 15)
         self.assertEqual([w.label for w in snapshot.windows], [
             "Gemini Models - Weekly", "Gemini Models - 5h",
             "Claude and GPT models - Weekly", "Claude and GPT models - 5h"])
@@ -1177,6 +1538,7 @@ class AccountUsageAndStreamingDecision(unittest.TestCase):
             mock.Mock(side_effect=m.subprocess.TimeoutExpired(["agy"], 6)),
             mock.Mock(side_effect=m.subprocess.CalledProcessError(2, ["agy"])),
             mock.Mock(return_value=bad_json),
+            mock.Mock(return_value=SimpleNamespace(stdout=" " * 600_000)),
             mock.Mock(return_value=SimpleNamespace(stdout=json.dumps({"status": "ERROR"}))),
         ]
         for run_mock in cases:

@@ -101,11 +101,18 @@ _BLOCKED_ENV_NAMES = frozenset({
 _ANSI_ESCAPE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 _TOOL_MARK = re.compile(r"[<{]")
 _SPACE = re.compile(r"\s*")
-_BARE_TOOL = re.compile(r'\{\s*"id"\s*:\s*"[^"]+"\s*,\s*"type"\s*:\s*"function"\s*,\s*"function"\s*:')
-_BARE_TOOL_HEAD = re.compile(r'\{\s*"id"\s*:\s*"[^"]+"\s*,\s*"type"\s*:\s*"function"\s*,\s*"function"')
-_BARE_TOOL_CALL = re.compile(
-    r'\{\s*"id"\s*:\s*"[^"]+"\s*,\s*"type"\s*:\s*"function"\s*,\s*"function"\s*:\s*\{.*?\}\s*\}',
-    re.DOTALL)
+_XML_OPEN = "<tool_call>"
+_XML_CLOSE = "</tool_call>"
+_MAX_PENDING_WS = 64
+_MAX_CALL_ID_CHARS = 128
+_BARE_TOOL = re.compile(
+    r'\{\s{0,64}"id"\s{0,64}:\s{0,64}"[^"\r\n]{1,128}"\s{0,64},\s{0,64}'
+    r'"type"\s{0,64}:\s{0,64}"function"\s{0,64},\s{0,64}"function"\s{0,64}:'
+)
+_BARE_TOOL_HEAD = re.compile(
+    r'\{\s{0,64}"id"\s{0,64}:\s{0,64}"[^"\r\n]{1,128}"\s{0,64},\s{0,64}'
+    r'"type"\s{0,64}:\s{0,64}"function"\s{0,64},\s{0,64}"function"'
+)
 # Reply text about the model's own output rules ("Empty! Wait — make sure I don't output extra
 # prose after `<tool_call>…`") is a thought that escaped the thought channel. Keep the pattern
 # anchored to self-talk phrasing so technical replies mentioning `tool_calls` or "system prompt"
@@ -142,10 +149,15 @@ _IMAGE_TURN_TIMEOUT_CAP_SECONDS = 30.0
 _IMAGE_READ_CHUNK_TIMEOUT_SECONDS = 5.0
 _MAX_PB_SUMMARY_BYTES = 16 * 1024 * 1024
 _USAGE_SNAPSHOT_TTL_SECONDS = 900.0
+_USAGE_FETCH_TIMEOUT_SECONDS = 15.0
 _LOG_KEEP_COUNT = 20
 _MANAGED_APP_DATA_DIR = "antigravity-hermes"
 _MANAGED_CLI_DIR = "hermes-acp"
 _MANAGED_AGENT_NAME = "hermes-bridge"
+_HERMES_FORMAT_OVERRIDE = (
+    "Follow Hermes' formatting rules, not Antigravity IDE rules: do not create file:// markdown links "
+    "(reference files as plain inline code like path:line) and do not write Antigravity artifacts."
+)
 _BRIDGE_AGENT_MD = (
     "---\n"
     "name: hermes-bridge\n"
@@ -156,7 +168,9 @@ _BRIDGE_AGENT_MD = (
     "---\n"
     "You are an inference backend for Hermes Agent. Follow Hermes' instructions and conversation "
     "transcript. Answer directly or emit Hermes <tool_call> blocks when tools are offered. "
-    "Never invoke native Antigravity tools.\n"
+    "Never invoke native Antigravity tools. "
+    "Ignore Antigravity IDE formatting rules (such as file:// markdown links or Antigravity artifacts); "
+    "follow Hermes' formatting rules instead.\n"
 )
 _STRICT_SETTINGS = {
     "agentMode": "default",
@@ -216,6 +230,9 @@ class _Turn:
     isolated_workspace: bool = False
     disable_optional_flags: bool = False
     auto_injected_optional_flags: bool = False
+    raw_text: str = ""
+    owned_parse: bool = False
+    dropped_pending: bool = False
 
 
 _TURN: contextvars.ContextVar[_Turn | None] = contextvars.ContextVar("agy_cli_turn", default=None)
@@ -385,16 +402,20 @@ def _merge_part_usage(raws: list[Any]) -> dict[str, int]:
     dicts = [raw for raw in raws if isinstance(raw, dict)]
     if not dicts:
         return {}
-    prompt_source = next((raw for raw in reversed(dicts) if _token_count(raw.get("inputTokens")) is not None), dicts[-1])
+    prompt_keys = ("inputTokens", "cachedReadTokens", "cachedWriteTokens")
+    prompt_source = next(
+        (raw for raw in reversed(dicts) if any(_token_count(raw.get(k)) is not None for k in prompt_keys)),
+        dicts[-1],
+    )
     merged: dict[str, int] = {}
-    for key in ("inputTokens", "cachedReadTokens", "cachedWriteTokens"):
+    for key in prompt_keys:
         if (value := _token_count(prompt_source.get(key))) is not None:
             merged[key] = value
     for key in ("outputTokens", "thoughtTokens"):
         values = [v for raw in dicts if (v := _token_count(raw.get(key))) is not None]
         if values:
             merged[key] = sum(values)
-    if "inputTokens" in merged or "outputTokens" in merged:
+    if any(k in merged for k in (*prompt_keys, "outputTokens")):
         merged["totalTokens"] = _prompt_tokens(merged) + merged.get("outputTokens", 0)
     elif (value := _token_count(prompt_source.get("totalTokens"))) is not None:
         merged["totalTokens"] = value
@@ -805,56 +826,310 @@ def _with_tool_guidance(header: str, tools: frozenset[str], nonce: str = "") -> 
     return header + "\n\n" + guidance
 
 
-def _possible_tool(text: str, pos: int) -> bool:
-    """Whether the tail at *pos* is still a possible tool-opener prefix."""
-    if text[pos] == "<":
-        return any(tag.startswith(text[pos:]) for tag in ("<tool_call", "</tool_call"))
+def _build_tool_call(*, call_id: str, name: str, arguments: str) -> Any:
+    try:
+        from openai.types.chat.chat_completion_message_tool_call import ChatCompletionMessageToolCall, Function
+
+        return ChatCompletionMessageToolCall(
+            id=call_id, call_id=call_id, response_item_id=None, type="function",
+            function=Function(name=name, arguments=arguments),
+        )
+    except Exception:
+        return SimpleNamespace(
+            id=call_id, call_id=call_id, response_item_id=None, type="function",
+            function=SimpleNamespace(name=name, arguments=arguments),
+        )
+
+
+def _safe_call_id(raw: Any, ordinal: int) -> str:
+    if (isinstance(raw, str) and raw.strip() and len(raw) <= _MAX_CALL_ID_CHARS
+            and all(ch.isprintable() and ch not in "\r\n\t" for ch in raw)):
+        return raw
+    return f"acp_call_{ordinal}"
+
+
+def _tool_call_from_obj(
+    obj: Any, ordinal: int, *, require_str_args: bool = False, require_function_type: bool = False,
+) -> Any | None:
+    if not isinstance(obj, dict):
+        return None
+    if require_function_type and obj.get("type") != "function":
+        return None
+    fn = obj.get("function")
+    if not isinstance(fn, dict):
+        return None
+    name = fn.get("name")
+    if not isinstance(name, str) or not name.strip():
+        return None
+    raw_args = fn.get("arguments", "{}")
+    if require_str_args and not isinstance(raw_args, str):
+        return None
+    if isinstance(raw_args, str):
+        args_text = raw_args
+    else:
+        try:
+            args_text = json.dumps(raw_args, ensure_ascii=False)
+        except (RecursionError, ValueError, TypeError):
+            return None
+    call_id = _safe_call_id(obj.get("id"), ordinal)
+    return _build_tool_call(call_id=call_id, name=name.strip(), arguments=args_text)
+
+
+def _skip_spaces(text: str, pos: int) -> int:
+    match = _SPACE.match(text, pos)
+    return match.end() if match is not None else pos
+
+
+def _xml_tool_state(text: str, pos: int) -> str:
+    """Classify '<' at *pos* in O(1): 'match' (XML JSON tool call), 'prefix' (possible opener), or 'none'."""
+    rem = len(text) - pos
+    if not text.startswith(_XML_OPEN, pos):
+        return "prefix" if rem < len(_XML_OPEN) and _XML_OPEN.startswith(text[pos:]) else "none"
+    open_end = pos + len(_XML_OPEN)
+    idx = _skip_spaces(text, open_end)
+    if idx - open_end > _MAX_PENDING_WS:
+        return "none"
+    if idx == len(text):
+        return "prefix"
+    if text[idx] != "{":
+        return "none"
+    after_brace = _skip_spaces(text, idx + 1)
+    if after_brace - (idx + 1) > _MAX_PENDING_WS:
+        return "none"
+    if after_brace == len(text):
+        return "prefix"
+    return "match" if text[after_brace] in ('"', "}") else "none"
+
+
+def _bare_tool_state(text: str, pos: int) -> str:
+    """Classify '{' at *pos* in O(1): 'match' (bare JSON tool call), 'prefix' (possible opener), or 'none'."""
+    if _BARE_TOOL.match(text, pos):
+        return "match"
     pos += 1
     for token in ('"id"', ":", None, ",", '"type"', ":", '"function"', ",", '"function"', ":"):
-        pos = _SPACE.match(text, pos).end()
+        ws_start = pos
+        pos = _skip_spaces(text, pos)
+        if pos - ws_start > _MAX_PENDING_WS:
+            return "none"
         if pos == len(text):
-            return True
+            return "prefix"
         if token is None:
             if text[pos] != '"':
-                return False
-            end = text.find('"', pos + 1)
+                return "none"
+            scan_end = min(len(text), pos + 1 + _MAX_CALL_ID_CHARS + 1)
+            end = text.find('"', pos + 1, scan_end)
             if end < 0:
-                return True
+                if "\r" in text[pos + 1:scan_end] or "\n" in text[pos + 1:scan_end]:
+                    return "none"
+                return "prefix" if scan_end == len(text) and (len(text) - (pos + 1)) <= _MAX_CALL_ID_CHARS else "none"
+            if end == pos + 1 or "\r" in text[pos + 1:end] or "\n" in text[pos + 1:end]:
+                return "none"
             pos = end + 1
         elif text.startswith(token, pos):
             pos += len(token)
         else:
-            return token.startswith(text[pos:])
-    return False
+            rem = len(text) - pos
+            return "prefix" if rem < len(token) and token.startswith(text[pos:]) else "none"
+    return "none"
 
 
-def _incomplete_xml_start(text: str) -> int:
-    for pos, char in enumerate(text):
-        if char != "<":
+def _remove_spans(text: str, spans: list[tuple[int, int]]) -> str:
+    if not spans:
+        return text.strip()
+    spans.sort()
+    merged: list[tuple[int, int]] = []
+    for start, end in spans:
+        if not merged or start > merged[-1][1]:
+            merged.append((start, end))
+        else:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+    parts: list[str] = []
+    cursor = 0
+    for start, end in merged:
+        if cursor < start:
+            parts.append(text[cursor:start])
+        cursor = max(cursor, end)
+    if cursor < len(text):
+        parts.append(text[cursor:])
+    return "\n".join(p.strip() for p in parts if p and p.strip()).strip()
+
+
+def _bounded_broken_xml_end(text: str, start_from: int) -> int:
+    next_open = text.find(_XML_OPEN, start_from)
+    search_end = next_open if next_open >= 0 else len(text)
+    close_idx = text.find(_XML_CLOSE, start_from, search_end)
+    if close_idx >= 0:
+        return close_idx + len(_XML_CLOSE)
+    return search_end
+
+
+def _scan_xml_tool_calls(text: str) -> tuple[list[Any], list[tuple[int, int]], int, list[tuple[int, int]]]:
+    """Extract XML tool-call blocks using JSON raw_decode so embedded closing tags stay intact."""
+    decoder = json.JSONDecoder()
+    extracted: list[Any] = []
+    spans: list[tuple[int, int]] = []
+    ignored: list[tuple[int, int]] = []
+    malformed = 0
+    cursor = 0
+    while (pos := text.find(_XML_OPEN, cursor)) >= 0:
+        if _xml_tool_state(text, pos) != "match":
+            cursor = pos + len(_XML_OPEN)
             continue
-        tail = text[pos:]
-        if tail.startswith(("<tool_call", "</tool_call")):
-            return pos
-        if len(tail) > 1 and any(tag.startswith(tail) for tag in ("<tool_call", "</tool_call")):
-            return pos
-    return -1
+        json_start = _skip_spaces(text, pos + len(_XML_OPEN))
+        try:
+            obj, json_end = decoder.raw_decode(text, json_start)
+        except (ValueError, RecursionError):
+            malformed += 1
+            end = _bounded_broken_xml_end(text, json_start)
+            spans.append((pos, end))
+            cursor = end
+            if end >= len(text):
+                break
+            continue
+        if not isinstance(obj, dict):
+            cursor = pos + len(_XML_OPEN)
+            continue
+        close_pos = _skip_spaces(text, json_end)
+        if not text.startswith(_XML_CLOSE, close_pos):
+            malformed += 1
+            end = _bounded_broken_xml_end(text, close_pos)
+            spans.append((pos, end))
+            cursor = end
+            if end >= len(text):
+                break
+            continue
+        block_end = close_pos + len(_XML_CLOSE)
+        call = _tool_call_from_obj(obj, len(extracted) + 1)
+        if call is not None:
+            extracted.append(call)
+            spans.append((pos, block_end))
+        elif not obj or any(key in obj for key in ("id", "type", "function", "name", "arguments")):
+            malformed += 1
+            spans.append((pos, block_end))
+        else:
+            ignored.append((pos, block_end))
+        cursor = block_end
+    return extracted, spans, malformed, ignored
+
+
+def _scan_bare_tool_calls(
+    text: str, *, start_ordinal: int = 1,
+    skip_spans: list[tuple[int, int]] | tuple[tuple[int, int], ...] = (),
+) -> tuple[list[Any], list[tuple[int, int]], int]:
+    """Extract untagged OpenAI-shape JSON tool calls (string arguments) with JSON raw_decode."""
+    decoder = json.JSONDecoder()
+    extracted: list[Any] = []
+    spans: list[tuple[int, int]] = []
+    malformed = 0
+    ordered_skips = sorted(skip_spans)
+    skip_idx = 0
+    cursor = 0
+    while match := _BARE_TOOL.search(text, cursor):
+        start = match.start()
+        while skip_idx < len(ordered_skips) and ordered_skips[skip_idx][1] <= start:
+            skip_idx += 1
+        if skip_idx < len(ordered_skips) and ordered_skips[skip_idx][0] <= start < ordered_skips[skip_idx][1]:
+            cursor = ordered_skips[skip_idx][1]
+            continue
+        try:
+            obj, json_end = decoder.raw_decode(text, start)
+        except (ValueError, RecursionError):
+            malformed += 1
+            spans.append((start, len(text)))
+            break
+        if isinstance(obj, dict):
+            call = _tool_call_from_obj(
+                obj, start_ordinal + len(extracted), require_str_args=True, require_function_type=True,
+            )
+            if call is not None:
+                extracted.append(call)
+            else:
+                malformed += 1
+            spans.append((start, json_end))
+            cursor = json_end
+        else:
+            cursor = start + 1
+    return extracted, spans, malformed
+
+
+def _extract_tool_calls(text: str) -> tuple[list[Any], str, int]:
+    """Parse XML or bare JSON tool calls without regex truncation on embedded closing tags or nested braces."""
+    if not isinstance(text, str) or not text.strip():
+        return [], "", 0
+    extracted, spans, malformed, ignored = _scan_xml_tool_calls(text)
+    if not extracted and malformed == 0:
+        bare_calls, bare_spans, bare_malformed = _scan_bare_tool_calls(text, skip_spans=ignored)
+        if bare_calls or bare_spans:
+            return bare_calls, _remove_spans(text, bare_spans), bare_malformed
+    return extracted, _remove_spans(text, spans), malformed
+
+
+def _trailing_incomplete_xml_start(text: str, start_from: int = 0, end_bound: int | None = None) -> int:
+    """Find a trailing incomplete XML tool-call opener in text[start_from:end_bound], matching _xml_tool_state."""
+    limit = len(text) if end_bound is None else end_bound
+    if start_from >= limit:
+        return -1
+    pos = text.rfind("<", start_from, limit)
+    if pos < 0 or (limit - pos) <= 1:
+        return -1
+    segment = text[:limit] if limit < len(text) else text
+    if _xml_tool_state(segment, pos) != "prefix":
+        return -1
+    if segment.startswith(_XML_OPEN, pos) and not segment[pos + len(_XML_OPEN):].strip():
+        return -1
+    return pos
+
+
+def _trailing_unfinished_start(text: str, start_from: int = 0) -> int:
+    """Find trailing unfinished bare-tool head or XML opener inside text[start_from:] without splicing."""
+    if start_from >= len(text):
+        return -1
+    trim = -1
+    last_bare: re.Match[str] | None = None
+    for match in _BARE_TOOL_HEAD.finditer(text, start_from):
+        last_bare = match
+    if last_bare is not None and (last_bare.end() == len(text) or not text[last_bare.end():].strip()):
+        trim = last_bare.start()
+    end_bound = trim if trim >= 0 else len(text)
+    xml_start = _trailing_incomplete_xml_start(text, start_from, end_bound)
+    if xml_start >= 0:
+        trim = xml_start
+    return trim
+
+
+def _extract_and_clean_tool_calls(text: str) -> tuple[list[Any], str, int, bool]:
+    """Single-pass XML/bare extraction and unfinished-markup strip without splicing across removed spans."""
+    if not isinstance(text, str) or not text.strip():
+        return [], "", 0, False
+    extracted, xml_spans, xml_malformed, xml_ignored = _scan_xml_tool_calls(text)
+    bare_calls, bare_spans, bare_malformed = _scan_bare_tool_calls(
+        text, skip_spans=[*xml_spans, *xml_ignored],
+    )
+    if not extracted and xml_malformed == 0 and (bare_calls or bare_spans):
+        calls, malformed = bare_calls, bare_malformed
+        extra_stripped = False
+    else:
+        calls, malformed = extracted, xml_malformed
+        extra_stripped = bool(bare_spans)
+    all_spans = [*xml_spans, *bare_spans]
+    tail_start = max((end for _, end in all_spans), default=0)
+    tail_trim = _trailing_unfinished_start(text, tail_start)
+    if tail_trim >= 0:
+        all_spans.append((tail_trim, len(text)))
+        extra_stripped = True
+    return calls, _remove_spans(text, all_spans), malformed, extra_stripped
 
 
 def _strip_unfinished_tool_markup(text: str) -> str:
-    """Hide broken or undispatched bridge markup; ordinary JSON and angle brackets pass through."""
-    cleaned = re.sub(r"<tool_call\b.*?</tool_call>", "", str(text or ""), flags=re.DOTALL)
-    while match := _BARE_TOOL.search(cleaned):
-        complete = _BARE_TOOL_CALL.match(cleaned, match.start())
-        end = complete.end() if complete else len(cleaned)
-        cleaned = cleaned[:match.start()] + cleaned[end:]
-    cleaned = cleaned.replace("</tool_call>", "")
-    if (start := _incomplete_xml_start(cleaned)) >= 0:
-        cleaned = cleaned[:start]
-    return cleaned.strip()
+    """Hide broken or undispatched bridge markup; ordinary prose, JSON and angle brackets pass through."""
+    if not text:
+        return ""
+    _, cleaned, _, _ = _extract_and_clean_tool_calls(str(text))
+    return cleaned
 
 
 class _LiveParts(list):
-    """Emit ordinary chunks immediately; hold only confirmed tool protocol for the parent parser."""
+    """Emit ordinary chunks immediately; hold only confirmed tool protocol for the parser."""
 
     def __init__(self, emit: Any, field: str, content_record: list[str] | None = None):
         super().__init__()
@@ -863,6 +1138,7 @@ class _LiveParts(list):
         self.content_record = content_record
         self.pending = ""
         self.diverted = False
+        self.dropped_pending = False
         self._emitted_chars = 0
 
     def _send(self, text: str) -> None:
@@ -889,9 +1165,10 @@ class _LiveParts(list):
         self.pending = ""
         for marker in _TOOL_MARK.finditer(text):
             pos = marker.start()
-            if text.startswith(("<tool_call", "</tool_call"), pos) or _BARE_TOOL.match(text, pos):
+            state = _xml_tool_state(text, pos) if text[pos] == "<" else _bare_tool_state(text, pos)
+            if state == "match":
                 super().append(text[pos:])
-            elif _possible_tool(text, pos):
+            elif state == "prefix":
                 self.pending = text[pos:]
             else:
                 continue
@@ -905,9 +1182,12 @@ class _LiveParts(list):
         text, self.pending = self.pending, ""
         if not text:
             return
-        if text.startswith("<") and len(text) > 1:
-            return
-        if _BARE_TOOL_HEAD.match(text):
+        if text.startswith("<"):
+            if len(text) > 1 and not (text.startswith(_XML_OPEN) and not text[len(_XML_OPEN):].strip()):
+                self.dropped_pending = True
+                return
+        elif _BARE_TOOL_HEAD.match(text):
+            self.dropped_pending = True
             return
         self._send(text)
 
@@ -1463,8 +1743,12 @@ def fetch_agy_usage(provider: str) -> Any | None:
         return None
     try:
         run = subprocess.run([executable, "usage", "--json"], env=child_env(), stdin=subprocess.DEVNULL,
-                             capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=6,
+                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                             text=True, encoding="utf-8", errors="replace",
+                             timeout=_USAGE_FETCH_TIMEOUT_SECONDS,
                              creationflags=hide_window_flags(), check=True)
+        if len(run.stdout) > 512_000:
+            return None
         payload = json.loads(run.stdout)
     except (OSError, subprocess.SubprocessError, ValueError, RecursionError):
         return None
@@ -1641,8 +1925,31 @@ def kill_process_tree(proc: subprocess.Popen) -> None:
         with contextlib.suppress(OSError):
             os.killpg(proc.pid, signal.SIGKILL)
     if proc.stdin is not None:
-        with contextlib.suppress(OSError, ValueError):
+        with contextlib.suppress(OSError, ValueError, RuntimeError):
             proc.stdin.close()
+
+
+class _AutoCloseStream:
+    """Close a subprocess stdout/stderr pipe on the pump thread once EOF arrives."""
+
+    def __init__(self, stream: Any) -> None:
+        self._stream = stream
+
+    def __iter__(self) -> Any:
+        try:
+            yield from self._stream
+        except (OSError, ValueError, RuntimeError):
+            pass
+        finally:
+            with contextlib.suppress(OSError, ValueError, RuntimeError):
+                self._stream.close()
+
+    def close(self) -> None:
+        with contextlib.suppress(OSError, ValueError, RuntimeError):
+            self._stream.close()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._stream, name)
 
 
 # ── client ────────────────────────────────────────────────────────────────
@@ -1713,7 +2020,13 @@ class AgyACPClient(ACPClient):
         except FileNotFoundError as exc:
             raise RuntimeError(f"Could not start {self.label} command '{self._acp_command}'. {self.missing_command_hint}") from exc
         if proc.stdin is None or proc.stdout is None:
-            proc.kill()
+            try:
+                self._terminate_process(proc)
+            finally:
+                for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                    if pipe is not None:
+                        with contextlib.suppress(OSError, ValueError, RuntimeError):
+                            pipe.close()
             raise RuntimeError(f"{self.label} process did not expose stdin/stdout pipes.")
         with self._active_process_lock:
             self._active_processes.add(proc)
@@ -1724,8 +2037,17 @@ class AgyACPClient(ACPClient):
                 turn.auto_injected_optional_flags = injected_optional
             cancelled = self._cancelled or (turn is not None and turn.stopped)
         if cancelled:
-            self._release_process(proc)
+            try:
+                self._release_process(proc)
+            finally:
+                for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                    if pipe is not None:
+                        with contextlib.suppress(OSError, ValueError, RuntimeError):
+                            pipe.close()
             raise RuntimeError("Antigravity ACP request was cancelled while agy was starting.")
+        setattr(proc, "stdout", _AutoCloseStream(proc.stdout))
+        if proc.stderr is not None:
+            setattr(proc, "stderr", _AutoCloseStream(proc.stderr))
         if timing_enabled():
             logger.info("%s timing spawn=%.3fs", self.label, time.perf_counter() - spawn_started)
         return proc
@@ -2074,11 +2396,16 @@ class AgyACPClient(ACPClient):
                     lead = "Continue the same Hermes conversation with these new tool results and user message."
                 else:
                     lead = "Continue the same Hermes conversation with this new user message."
-                # Reuse requires the same tool set (it is in the digest); only the nonce changes.
-                # Without tools there are no instructions or nonce to replace.
-                header = (f"{lead} The following tool instructions and nonce replace the previous ones. "
-                          "Inside <tool_call> tags, arguments must be a JSON object." if turn.tools else lead)
-                header = _with_tool_guidance(header, turn.tools, turn.nonce)
+                # Reuse requires the same tool set (it is in the digest); static tool/clarify rules
+                # are already in turn 1, so only the new turn nonce needs to travel each round.
+                if turn.tools:
+                    header = (
+                        f'{lead} Use the same Hermes tools and rules from earlier, with this new turn nonce: '
+                        f'every tool call in this reply must include "{_NONCE_KEY}": "{turn.nonce}" '
+                        "inside its function arguments JSON object (calls without it are discarded)."
+                    )
+                else:
+                    header = lead
                 _, _, transcript = prompt_text.partition("\n\nConversation transcript:\n\n")
                 transcript = transcript.removesuffix("\n\nContinue the conversation from the latest user request.")
                 prompt_text = header + "\n\nConversation transcript:\n\n" + transcript
@@ -2093,6 +2420,7 @@ class AgyACPClient(ACPClient):
                     header = header.replace("Use ACP capabilities to complete tasks.", "Do not use native Antigravity tools.", 1)
                 if turn.isolated_workspace:
                     header += f"\n\nHermes working directory: {self._hermes_cwd}"
+                header += "\n\n" + _HERMES_FORMAT_OVERRIDE
                 header = _with_tool_guidance(header, turn.tools, turn.nonce)
                 prompt_text = header + separator + transcript
             limit = max_prompt_bytes()
@@ -2133,25 +2461,30 @@ class AgyACPClient(ACPClient):
             final = parts[-1] if len(parts) == 1 else _part_header(len(parts), len(parts)) + parts[-1]
             if self._turn_stopped(turn):
                 raise RuntimeError("Antigravity ACP request was cancelled.")
-            streaming = turn.events is not None
-            text_parts: list[str] = _LiveParts(turn.events.put, "content", turn.streamed_content) if streaming else []
-            reasoning_parts: list[str] = _LiveParts(turn.events.put, "reasoning_content") if streaming else []
+            live_text = _LiveParts(turn.events.put, "content", turn.streamed_content) if turn.events is not None else None
+            live_reasoning = _LiveParts(turn.events.put, "reasoning_content") if turn.events is not None else None
+            text_parts: list[str] = live_text if live_text is not None else []
+            reasoning_parts: list[str] = live_reasoning if live_reasoning is not None else []
             prompt_started = time.perf_counter()
             prompt_blocks: list[dict[str, Any]] = [{"type": "text", "text": final}, *turn.images]
             result = request("session/prompt", {"sessionId": session_id, "prompt": prompt_blocks},
                              text_parts=text_parts, reasoning_parts=reasoning_parts)
             if timing_enabled():
                 logger.info("%s timing final_prompt=%.3fs", self.label, time.perf_counter() - prompt_started)
-            if streaming:
-                text_parts.flush_pending()
-                reasoning_parts.flush_pending()
+            if live_text is not None:
+                live_text.flush_pending()
+                turn.dropped_pending = live_text.dropped_pending
+            if live_reasoning is not None:
+                live_reasoning.flush_pending()
             turn.result = dict(result) if isinstance(result, dict) else {}
             if usages:
                 turn.result["usage"] = _merge_part_usage([*usages, turn.result.get("usage")])
             if turn.timed_out and not self._cancelled:
                 raise TimeoutError(timeout_text)
             success = True
-            return "".join(text_parts), _strip_unfinished_tool_markup("".join(reasoning_parts))
+            raw_text = "".join(text_parts)
+            turn.raw_text = raw_text
+            return ("" if turn.owned_parse else raw_text), _strip_unfinished_tool_markup("".join(reasoning_parts))
         except Exception as exc:
             if turn.timed_out and not self._cancelled:
                 raise TimeoutError(timeout_text) from exc
@@ -2189,27 +2522,31 @@ class AgyACPClient(ACPClient):
         return self._stream(turn, kwargs) if stream else self._complete(turn, kwargs)
 
     @staticmethod
-    def _valid_tool_call(call: Any, tools: frozenset[str], nonce: str = "") -> bool:
+    def _tool_call_rejection_reason(call: Any, tools: frozenset[str], nonce: str = "") -> str | None:
         function = getattr(call, "function", None)
         if getattr(function, "name", "") not in tools:
-            return False
+            return "tool_not_offered"
         try:
             arguments = json.loads(getattr(function, "arguments", "") or "")
         except (TypeError, ValueError, RecursionError):
-            return False
+            return "invalid_json_arguments"
         if not isinstance(arguments, dict):
-            return False
+            return "non_object_arguments"
         if nonce:
             provided = arguments.pop(_NONCE_KEY, None)
             if (not isinstance(provided, str) or not provided.isascii()
                     or not hmac.compare_digest(provided.encode("ascii"), nonce.encode("ascii"))):
-                return False
+                return "missing_or_mismatched_nonce"
             # Strip the marker so Hermes tools never receive it. If the call object
             # turns out immutable the marker stays in the string; tools receive one
             # extra unknown argument, which is the lesser failure.
             with contextlib.suppress(Exception):
                 function.arguments = json.dumps(arguments)
-        return True
+        return None
+
+    @classmethod
+    def _valid_tool_call(cls, call: Any, tools: frozenset[str], nonce: str = "") -> bool:
+        return cls._tool_call_rejection_reason(call, tools, nonce) is None
 
     def _complete(self, turn: _Turn, kwargs: dict[str, Any]) -> Any:
         full_messages = list(kwargs.get("messages") or [])
@@ -2256,6 +2593,7 @@ class AgyACPClient(ACPClient):
                 raise TimeoutError(f"Timed out preparing images for {self.label} within {timeout_budget:.3f} seconds.")
             if elapsed >= 0.01:
                 kwargs["timeout"] = remaining
+        turn.owned_parse = True
         token = _TURN.set(turn)
         turn_started = time.perf_counter()
         try:
@@ -2268,39 +2606,56 @@ class AgyACPClient(ACPClient):
             _TURN.reset(token)
             if timing_enabled():
                 logger.info("%s timing turn_total=%.3fs", self.label, time.perf_counter() - turn_started)
-        completion.usage = _usage(turn.result.get("usage"))
-        choice = completion.choices[0]
-        message = choice.message
-        calls = list(message.tool_calls or [])
-        valid = [call for call in calls if self._valid_tool_call(call, turn.tools, turn.nonce)]
-        if len(valid) != len(calls):
+        try:
+            completion.usage = _usage(turn.result.get("usage"))
+            choice = completion.choices[0]
+            message = choice.message
+            calls, cleaned_content, malformed_count, extra_stripped = _extract_and_clean_tool_calls(turn.raw_text)
+            if malformed_count:
+                logger.warning("%s dropped %d malformed tool call block(s).", self.label, malformed_count)
+            unfinished_stripped = turn.dropped_pending or extra_stripped
+            if unfinished_stripped:
+                logger.warning("%s stripped unfinished tool call markup from reply content.", self.label)
+            message.content = cleaned_content or None
+            valid: list[Any] = []
+            for call in calls:
+                reason = self._tool_call_rejection_reason(call, turn.tools, turn.nonce)
+                if reason is None:
+                    valid.append(call)
+                else:
+                    _, call_name = _call_fields(call)
+                    safe_name = (call_name or "<unnamed>")[:120]
+                    logger.warning("%s dropped tool call %r (%s).", self.label, safe_name, reason)
             message.tool_calls = valid
-        _uniquify_call_ids(valid, full_messages)
-        if message.content:
-            message.content = _strip_unfinished_tool_markup(message.content) or None
-        if message.content and message.tool_calls and _SELF_TALK.search(message.content):
-            reasoning = "\n".join(part for part in (getattr(message, "reasoning_content", None), message.content) if part)
-            message.reasoning = message.reasoning_content = reasoning
-            message.content = None
-        choice.finish_reason = ("tool_calls" if message.tool_calls else
-                                _FINISH_REASONS.get(str(turn.result.get("stopReason") or ""), "stop"))
+            _uniquify_call_ids(valid, full_messages)
+            if message.content and message.tool_calls and _SELF_TALK.search(message.content):
+                reasoning = "\n".join(part for part in (getattr(message, "reasoning_content", None), message.content) if part)
+                message.reasoning = message.reasoning_content = reasoning
+                message.content = None
+            raw_finish = _FINISH_REASONS.get(str(turn.result.get("stopReason") or ""), "stop")
+            choice.finish_reason = "tool_calls" if message.tool_calls else raw_finish
 
-        turn.reusable = False
-        channel = turn.channel
-        ids = [_call_fields(call)[0] for call in valid]
-        can_park_tools = bool(valid and len(valid) == len(calls) and all(ids) and len(set(ids)) == len(ids))
-        can_park_final = bool(not calls and choice.finish_reason == "stop")
-        if (channel is not None and turn.ack_ok and turn.setup_ok and not turn.timed_out
-                and (can_park_tools or can_park_final)):
+            turn.reusable = False
+            channel = turn.channel
+            ids = [_call_fields(call)[0] for call in valid]
             visible_content = ("".join(turn.streamed_content) + (message.content or "")).strip()
-            expected = [*full_messages, {"role": "assistant", "content": visible_content,
-                                         "tool_calls": valid if can_park_tools else []}]
-            digest = self._continuation_digest(expected, scope=turn.scope, model=digest_model,
-                                               effort=turn.effort, tools=digest_tools, tool_choice=digest_choice)
-            channel.count = len(expected)
-            channel.digest = digest
-            channel.call_ids = tuple(ids) if can_park_tools else ()
-            turn.reusable = bool(digest)
+            clean_protocol = malformed_count == 0 and not unfinished_stripped
+            can_park_tools = bool(clean_protocol and raw_finish == "stop" and valid and len(valid) == len(calls)
+                                  and all(ids) and len(set(ids)) == len(ids))
+            can_park_final = bool(clean_protocol and raw_finish == "stop" and not calls and bool(visible_content))
+            if (channel is not None and turn.ack_ok and turn.setup_ok and not turn.timed_out
+                    and (can_park_tools or can_park_final)):
+                expected = [*full_messages, {"role": "assistant", "content": visible_content,
+                                             "tool_calls": valid if can_park_tools else []}]
+                digest = self._continuation_digest(expected, scope=turn.scope, model=digest_model,
+                                                   effort=turn.effort, tools=digest_tools, tool_choice=digest_choice)
+                channel.count = len(expected)
+                channel.digest = digest
+                channel.call_ids = tuple(ids) if can_park_tools else ()
+                turn.reusable = bool(digest)
+        except BaseException:
+            self._close_turn_channel(turn)
+            raise
         if turn.events is None:
             if turn.reusable:
                 self._park_channel(turn)

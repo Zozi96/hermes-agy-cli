@@ -208,6 +208,50 @@ for line in sys.stdin:
             update("agent_message_chunk", "for the ACP agent backend.")
             result(mid)
             continue
+        if "PROSE_WITH_XML_TAG" in text:
+            open_tag = "<" + "tool_call>"
+            close_tag = "</" + "tool_call>"
+            update("agent_thought_chunk", "Thinking about ")
+            update("agent_thought_chunk", open_tag + " usage in prose.")
+            update("agent_message_chunk", "El plugin usa `")
+            update("agent_message_chunk", open_tag + "` y ejemplo `" + open_tag + "{...}" + close_tag)
+            update("agent_message_chunk", "` sin truncar.")
+            result(mid)
+            continue
+        if "ARG_WITH_CLOSE_TAG" in text:
+            close_tag = "</" + "tool_call>"
+            args1 = {"old_string": "{}" + close_tag + " tail", "new_string": "fixed"}
+            if current_nonce:
+                args1["_agy_nonce"] = current_nonce
+            call1 = {"id": "close_1", "type": "function", "function": {"name": "patch", "arguments": args1}}
+            call2 = tool_call("skills_list", {}, "close_2")
+            update("agent_message_chunk", xml_call(call1) + "\n" + xml_call(call2))
+            result(mid)
+            continue
+        if "BARE_NESTED_BRACES" in text:
+            args = {"code": "d = {'a': {'b': 1}}"}
+            if current_nonce:
+                args["_agy_nonce"] = current_nonce
+            call = {"id": "bare_nested_1", "type": "function",
+                    "function": {"name": "execute_code", "arguments": json.dumps(args)}}
+            update("agent_message_chunk", json.dumps(call))
+            result(mid)
+            continue
+        if "EMPTY_REPLY" in text:
+            update("agent_thought_chunk", "thinking only")
+            result(mid)
+            continue
+        if "PARTIAL_VALID_PLUS_MALFORMED" in text:
+            open_tag = "<" + "tool_call>"
+            update("agent_message_chunk", xml_call(tool_call("skills_list", {}, "good_1")) + "\n" + open_tag + '{"id":"broken"')
+            result(mid)
+            continue
+        if "TRUNCATED_PREFIX_STREAM" in text:
+            open_tag = "<" + "tool_call>"
+            update("agent_message_chunk", "OK ")
+            update("agent_message_chunk", open_tag + " {")
+            result(mid)
+            continue
         if "CLOSE_BLOCK" in text:
             update("agent_message_chunk", "first delta")
             time.sleep(600)
