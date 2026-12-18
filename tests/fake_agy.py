@@ -241,6 +241,11 @@ for line in sys.stdin:
             update("agent_thought_chunk", "thinking only")
             result(mid)
             continue
+        if "MANY_TOOL_CALLS" in text:
+            calls = [xml_call(tool_call("skills_list", {}, f"many_{n}")) for n in range(1, 26)]
+            update("agent_message_chunk", "\n".join(calls))
+            result(mid)
+            continue
         if "PARTIAL_VALID_PLUS_MALFORMED" in text:
             open_tag = "<" + "tool_call>"
             update("agent_message_chunk", xml_call(tool_call("skills_list", {}, "good_1")) + "\n" + open_tag + '{"id":"broken"')

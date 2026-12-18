@@ -79,6 +79,7 @@ Streaming is real streaming on Hermes versions with the `process://` external-pr
 | `HERMES_AGY_ACP_MAX_PROMPT_BYTES` | Largest prompt sent as one message (default `160000`) |
 | `HERMES_AGY_ACP_REUSE` | Set to `0`, `false`, `no` or `off` to disable scoped ACP session continuation (default on) |
 | `HERMES_AGY_ACP_IDLE_SECONDS` | How long a parked session waits between rounds or user turns before it is closed (default `1800`) |
+| `HERMES_AGY_ACP_MAX_TOOL_CALLS` | Most tool calls one reply may run (default `20`, max `500`). Extra calls are dropped and the next prompt tells the model how many were cut |
 | `HERMES_AGY_ACP_ISOLATE` | Set to `0`, `false`, `no` or `off` to disable private `--gemini-dir`, `--agent`, `--sandbox` and empty workspace isolation (default on) |
 | `HERMES_AGY_ACP_KEEP_HISTORY` | Set to `1`, `true`, `yes` or `on` to keep isolated ACP conversation files on disk after a session closes (default off) |
 | `HERMES_AGY_ACP_TIMING` | Set to `1` to log numeric per-phase metrics (spawn, setup, reuse flag, bytes/parts, ACK and prompt durations, turn total) |

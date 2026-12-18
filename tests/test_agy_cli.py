@@ -1312,6 +1312,39 @@ class AgainstFakeAgent(unittest.TestCase):
                 self.assertEqual(content, expected_content)
                 self.assertEqual(reasoning, expected_reasoning)
 
+    def test_reply_with_too_many_tool_calls_runs_the_cap_and_tells_the_model(self):
+        with self.assertLogs(m.logger, level="WARNING") as logs:
+            completion = self.client.chat.completions.create(
+                model="gemini-4-neon", messages=[{"role": "user", "content": "MANY_TOOL_CALLS"}],
+                tools=self._tools(), timeout=60, agy_session_scope="many-calls")
+        calls = completion.choices[0].message.tool_calls
+        self.assertEqual(len(calls), m.max_tool_calls())
+        self.assertEqual([c.id for c in calls[:-1]], [f"many_{n}" for n in range(1, 20)])
+        self.assertEqual(calls[-1].id, "many_20__agycap5")
+        self.assertEqual(completion.choices[0].finish_reason, "tool_calls")
+        self.assertIsNone(self.client._idle, "a capped reply must not park: Hermes' transcript differs")
+        self.assertTrue(any("first 20 of 25 tool calls" in line for line in logs.output))
+
+        projected = m._project_tool_results([
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "many_20__agycap5_d2", "type": "function", "function": {"name": "skills_list", "arguments": "{}"}},
+                {"id": "plain", "type": "function", "function": {"name": "skills_list", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "many_20__agycap5_d2", "content": "ok"},
+            {"role": "tool", "tool_call_id": "plain", "content": "ok"},
+        ])
+        self.assertIn("asked for 5 more tool call(s)", projected[1]["content"])
+        self.assertIn("at most 20", projected[1]["content"])
+        self.assertNotIn("agy-cli:", projected[2]["content"])
+
+        with mock.patch.dict(os.environ, {"HERMES_AGY_ACP_MAX_TOOL_CALLS": "3"}):
+            self.assertEqual(m.max_tool_calls(), 3)
+            self.assertIn("at most 3 tool calls per reply", m._with_tool_guidance("H", frozenset({"skills_list"})))
+        for raw in ("0", "-4", "many"):
+            with mock.patch.dict(os.environ, {"HERMES_AGY_ACP_MAX_TOOL_CALLS": raw}):
+                self.assertEqual(m.max_tool_calls(), 20)
+        with mock.patch.dict(os.environ, {"HERMES_AGY_ACP_MAX_TOOL_CALLS": "9999"}):
+            self.assertEqual(m.max_tool_calls(), 500)
+
     def test_dropped_malformed_and_empty_replies_warn_and_never_park(self):
         with self.assertLogs(m.logger, level="WARNING") as logs:
             completion = self.client.chat.completions.create(

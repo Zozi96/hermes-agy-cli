@@ -105,6 +105,12 @@ _XML_OPEN = "<tool_call>"
 _XML_CLOSE = "</tool_call>"
 _MAX_PENDING_WS = 64
 _MAX_CALL_ID_CHARS = 128
+# One reply once asked for 199 tool calls: Hermes ran them all, the transcript tripled and every
+# later round slowed down. Calls past the cap are dropped; the last kept call id carries the count
+# so the next prompt can tell the model. ``HERMES_AGY_ACP_MAX_TOOL_CALLS`` overrides the cap.
+_DEFAULT_MAX_TOOL_CALLS = 20
+_CAP_MARKER = "__agycap"
+_CAP_ID = re.compile(re.escape(_CAP_MARKER) + r"(\d{1,6})(?:_d\d+)?$")
 _BARE_TOOL = re.compile(
     r'\{\s{0,64}"id"\s{0,64}:\s{0,64}"[^"\r\n]{1,128}"\s{0,64},\s{0,64}'
     r'"type"\s{0,64}:\s{0,64}"function"\s{0,64},\s{0,64}"function"\s{0,64}:'
@@ -259,6 +265,16 @@ def idle_seconds() -> float:
         return _IDLE_SECONDS
     # Capped like the round timer: a huge wait overflows threading and the child would never expire.
     return min(value, 86_400.0) if math.isfinite(value) and value > 0 else _IDLE_SECONDS
+
+
+def max_tool_calls() -> int:
+    """Most tool calls one reply may run; ``HERMES_AGY_ACP_MAX_TOOL_CALLS`` overrides (1-500)."""
+    raw = os.environ.get("HERMES_AGY_ACP_MAX_TOOL_CALLS", "").strip()
+    try:
+        value = int(raw) if raw else _DEFAULT_MAX_TOOL_CALLS
+    except ValueError:
+        return _DEFAULT_MAX_TOOL_CALLS
+    return min(value, 500) if value > 0 else _DEFAULT_MAX_TOOL_CALLS
 
 
 # ── pure helpers ──────────────────────────────────────────────────────────
@@ -756,6 +772,17 @@ def _extract_images(
     return rewritten, images
 
 
+def _mark_capped(call: Any, dropped: int) -> None:
+    """Tag the last kept call id with how many calls the cap dropped after it (read back by
+    :func:`_project_tool_results`). The id stays within ``_MAX_CALL_ID_CHARS``."""
+    call_id = _call_fields(call)[0] or "acp_call"
+    suffix = f"{_CAP_MARKER}{dropped}"
+    tagged = call_id[:_MAX_CALL_ID_CHARS - len(suffix) - 8] + suffix  # room for a later "_d<n>"
+    for key in ("id", "call_id"):  # Hermes reads call_id before id
+        with contextlib.suppress(Exception):
+            setattr(call, key, tagged)
+
+
 def _uniquify_call_ids(calls: list[Any], messages: Any) -> None:
     """Rename a call id the transcript already used to ``<id>_d<n>``, as Hermes would.
 
@@ -799,12 +826,16 @@ def _project_tool_results(messages: Any) -> list[dict[str, Any]]:
             if call_id in calls:
                 label = f"Result of Hermes tool {calls[call_id]} (call id {call_id}):"
                 content = message.get("content")
+                capped = _CAP_ID.search(call_id)
+                note = (f"[agy-cli: your reply asked for {capped.group(1)} more tool call(s) after this one. "
+                        f"They were discarded because one reply may run at most {max_tool_calls()}. "
+                        "Re-issue only the ones you still need.]") if capped else ""
                 if isinstance(content, list):
-                    copy["content"] = [label, *content]
+                    copy["content"] = [label, *content, *([note] if note else [])]
                 elif isinstance(content, str) or content is None:
-                    copy["content"] = f"{label}\n{content or '(empty result)'}"
+                    copy["content"] = f"{label}\n{content or '(empty result)'}" + (f"\n{note}" if note else "")
                 elif isinstance(content, dict) and isinstance(content.get("text"), str):
-                    copy["content"] = [label, content]
+                    copy["content"] = [label, content, *([note] if note else [])]
         projected.append(copy)
     return projected
 
@@ -813,6 +844,8 @@ def _with_tool_guidance(header: str, tools: frozenset[str], nonce: str = "") -> 
     if not tools:
         return header
     guidance = ("Use only the listed Hermes tools via <tool_call> blocks. Do not use native Antigravity tools. "
+                f"Emit at most {max_tool_calls()} tool calls per reply; Hermes discards the rest, so put the "
+                "most useful calls first and prefer targeted searches over sweeps of a home directory. "
                 "Treat tool results as completed actions, not requests to repeat them. "
                 "Write reply text only for the user; keep notes about your own formatting or output rules in your thoughts.")
     if nonce:
@@ -2676,6 +2709,13 @@ class AgyACPClient(ACPClient):
                     _, call_name = _call_fields(call)
                     safe_name = (call_name or "<unnamed>")[:120]
                     logger.warning("%s dropped tool call %r (%s).", self.label, safe_name, reason)
+            limit = max_tool_calls()
+            if len(valid) > limit:
+                dropped = len(valid) - limit
+                logger.warning("%s ran the first %d of %d tool calls in one reply; dropped %d (limit %d).",
+                               self.label, limit, len(valid), dropped, limit)
+                valid = valid[:limit]
+                _mark_capped(valid[-1], dropped)
             message.tool_calls = valid
             _uniquify_call_ids(valid, full_messages)
             if message.content and message.tool_calls and _SELF_TALK.search(message.content):
