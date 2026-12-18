@@ -16,15 +16,6 @@ from typing import Any
 from providers import register_provider
 from providers.base import ProviderProfile
 
-_FAMILIES = (
-    "gemini-4-neon",
-    "gemini-4-carbon",
-    "gemini-4-hydrogen",
-    "gemini-pro-orchestrator-neon",
-    "gemini-pro-orchestrator",
-    "claude-opus-5-5",
-    "claude-sonnet-5-5",
-)
 # agy runs its Orchestrator models on a fixed reasoning budget: no thought_level, no effort-suffixed ids.
 _FIXED_BUDGET_PREFIX = "gemini-pro-orchestrator"
 _MODELS_CACHE_TTL_SECONDS = 300.0
@@ -262,13 +253,17 @@ class AgyACPProfile(ProviderProfile):
 _CAN_STREAM = hasattr(ProviderProfile, "supports_streaming")
 _PROFILE_FIELDS = ({f.name for f in dataclasses.fields(ProviderProfile)}
                    if dataclasses.is_dataclass(ProviderProfile) else set())
-# Declare vision support for all Antigravity families, and hide effort controls on fixed-budget
-# Orchestrator models. Only pass fields this Hermes release's ProviderProfile knows.
-_MODEL_CAPABILITIES = {
-    model: ({"supports_reasoning": False, "supports_vision": True} if _fixed_budget(model)
-            else {"supports_vision": True})
-    for model in _FAMILIES
-}
+# Declare vision support for any model agy advertises, and hide effort controls on fixed-budget
+# Orchestrator models. Rule-based so newly added models work without a hardcoded list.
+class _ModelCapabilities(dict[str, dict[str, Any]]):
+    def get(self, key: Any, default: Any = None) -> Any:
+        if not isinstance(key, str) or not key.strip():
+            return default
+        return ({"supports_reasoning": False, "supports_vision": True} if _fixed_budget(key)
+                else {"supports_vision": True})
+
+
+_MODEL_CAPABILITIES = _ModelCapabilities()
 _OPTIONAL_PROFILE_FIELDS: dict[str, Any] = {
     "supports_streaming": True,
     "supports_vision": True,
@@ -298,7 +293,9 @@ agy_cli = AgyACPProfile(
     process_command_env_vars=("HERMES_AGY_ACP_COMMAND", "AGY_CLI_PATH"),
     process_args_env_var="HERMES_AGY_ACP_ARGS",
     login_args=("login",),
-    fallback_models=_FAMILIES,
+    # No hardcoded model list: Hermes puts fallback_models ahead of live fetch_models() results,
+    # which pins stale ids and pushes newly added models (e.g. gemini-helium) to the bottom.
+    fallback_models=(),
     **{key: value for key, value in _OPTIONAL_PROFILE_FIELDS.items() if key in _PROFILE_FIELDS},
 )
 

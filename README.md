@@ -37,7 +37,7 @@ Check routing with `-v`: a `Provider fallback:` line means another provider answ
 
 ## Models and reasoning effort
 
-The plugin offers the models your account advertises in `session/new`. With agy 1.6.0: `gemini-4-neon`, `gemini-4-carbon`, `gemini-4-hydrogen`, `gemini-pro-orchestrator-neon`, `gemini-pro-orchestrator`, `claude-opus-5-5`, `claude-sonnet-5-5`.
+The plugin loads the models your account advertises in `session/new` automatically (no hardcoded model list) and keeps Gemini models first while preserving `agy`'s order within each group.
 
 Hermes' reasoning effort (`--reasoning`, `agent.reasoning_effort`, `/reasoning low|medium|high|xhigh`) becomes agy's `thought_level` (`minimal` maps to `low`, `max` to `xhigh`). The combined ids from `agy models`, such as `gemini-4-neon-low`, also work; the suffix sets the effort. Effort is independent of transcript display: `/reasoning show` and `/reasoning hide` only control whether Hermes shows the client-visible reasoning summaries agy streams; they do not change `thought_level`.
 

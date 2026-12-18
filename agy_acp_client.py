@@ -2357,6 +2357,7 @@ class AgyACPClient(ACPClient):
                 raw_label = opt.get("name")
                 label = _safe_group_name(raw_label if isinstance(raw_label, str) else model_id) or model_id
                 entries.append({"id": model_id, "label": label, "note": ""})
+            entries.sort(key=lambda entry: 0 if entry["id"].lower().startswith("gemini-") else 1)
             return entries
         finally:
             try:

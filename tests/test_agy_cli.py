@@ -2082,17 +2082,46 @@ class IsolationHygieneAndIntegration(unittest.TestCase):
             with mock.patch.object(m, "_real_home", return_value="/synthetic/other-home"):
                 self.assertIsNone(m.peek_cached_agy_usage())
 
+    def test_live_model_order_puts_gemini_first_without_hardcoded_list(self):
+        from hermes_cli.models import merge_profile_catalog
+
+        profile = profile_module().agy_cli
+        self.assertEqual(profile.fallback_models, ())
+        live = ["claude-opus-5-5", "gemini-4-neon", "gemini-4-carbon", "gemini-helium", "claude-sonnet-5-5"]
+        self.assertEqual(merge_profile_catalog(profile.name, profile, live), live)
+        self.assertIsNone(merge_profile_catalog(profile.name, profile, None))
+
+        mixed = {"sessionId": "s-order", "configOptions": [
+            {"id": "model", "category": "model", "type": "select", "currentValue": "claude-opus-5-5",
+             "options": [{"value": v, "name": v} for v in (
+                 "claude-opus-5-5", "gemini-4-neon", "claude-sonnet-5-5",
+                 "gemini-4-carbon", "gemini-helium", "gemini-4-hydrogen",
+             )]},
+        ]}
+        client = m.AgyACPClient(command=sys.executable, args=[FAKE], acp_cwd=self.tmp)
+        try:
+            with mock.patch.object(client, "_enter_session", return_value=(mixed, None)):
+                entries = client.list_model_entries(timeout_seconds=10)
+        finally:
+            client.close()
+        self.assertEqual([e["id"] for e in entries], [
+            "gemini-4-neon", "gemini-4-carbon", "gemini-helium", "gemini-4-hydrogen",
+            "claude-opus-5-5", "claude-sonnet-5-5",
+        ])
+
     def test_profile_caches_discovery_and_status_supports_vision_aux_and_auth_handler(self):
         import io
         from agent.models_dev import get_model_capabilities
 
         profile = profile_module().agy_cli
         profile.invalidate_catalog_cache()
+        self.assertEqual(profile.fallback_models, ())
         self.assertEqual(profile.default_aux_model, "gemini-4-hydrogen")
         self.assertTrue(getattr(profile, "ambient_credentials", False))
         self.assertTrue(profile.supports_vision)
+        self.assertIsNone(profile.model_capabilities.get(""))
         with mock.patch("providers.get_provider_profile", return_value=profile):
-            for model in profile.fallback_models:
+            for model in ("gemini-4-neon", "gemini-helium", "gemini-pro-orchestrator-neon", "claude-sonnet-5-5"):
                 caps = get_model_capabilities(profile.name, model, config={})
                 assert caps is not None
                 self.assertIs(caps.supports_vision, True)
