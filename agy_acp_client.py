@@ -963,6 +963,50 @@ def _bounded_broken_xml_end(text: str, start_from: int) -> int:
     return search_end
 
 
+_JSON_ESCAPABLE = frozenset('"\\/bfnrtu')
+
+
+def _raw_decode_lenient_escapes(decoder: json.JSONDecoder, text: str, start: int, end: int) -> tuple[Any, int] | None:
+    """Decode text[start:end] after doubling backslashes JSON does not allow (``\\$``, ``\\'``, ``\\s``).
+
+    Models write shell and regex escapes into tool-call JSON strings verbatim. Doubling the
+    backslash keeps the exact text the model meant to run. Returns (object, end offset in *text*)
+    or None when nothing needed repair or the block is still not JSON.
+    """
+    out: list[str] = []
+    inserts: list[int] = []  # positions in the repaired text where a backslash was added
+    length = 0
+    in_string = False
+    i = start
+    while i < end:
+        ch = text[i]
+        if in_string and ch == "\\":
+            nxt = text[i + 1] if i + 1 < end else ""
+            if nxt and nxt in _JSON_ESCAPABLE:
+                out.append(ch + nxt)
+                length += 2
+                i += 2
+                continue
+            inserts.append(length)
+            out.append("\\\\")
+            length += 2
+            i += 1
+            continue
+        if ch == '"':
+            in_string = not in_string
+        out.append(ch)
+        length += 1
+        i += 1
+    if not inserts:
+        return None
+    try:
+        obj, repaired_end = decoder.raw_decode("".join(out), 0)
+    except (ValueError, RecursionError):
+        return None
+    # Each repaired escape added one character; map the decoded end back onto *text*.
+    return obj, start + repaired_end - sum(1 for index in inserts if index < repaired_end)
+
+
 def _scan_xml_tool_calls(text: str) -> tuple[list[Any], list[tuple[int, int]], int, list[tuple[int, int]]]:
     """Extract XML tool-call blocks using JSON raw_decode so embedded closing tags stay intact."""
     decoder = json.JSONDecoder()
@@ -979,13 +1023,19 @@ def _scan_xml_tool_calls(text: str) -> tuple[list[Any], list[tuple[int, int]], i
         try:
             obj, json_end = decoder.raw_decode(text, json_start)
         except (ValueError, RecursionError):
-            malformed += 1
-            end = _bounded_broken_xml_end(text, json_start)
-            spans.append((pos, end))
-            cursor = end
-            if end >= len(text):
-                break
-            continue
+            next_open = text.find(_XML_OPEN, json_start)
+            lenient = _raw_decode_lenient_escapes(decoder, text, json_start,
+                                                  next_open if next_open >= 0 else len(text))
+            if lenient is not None:
+                obj, json_end = lenient
+            else:
+                malformed += 1
+                end = _bounded_broken_xml_end(text, json_start)
+                spans.append((pos, end))
+                cursor = end
+                if end >= len(text):
+                    break
+                continue
         if not isinstance(obj, dict):
             cursor = pos + len(_XML_OPEN)
             continue

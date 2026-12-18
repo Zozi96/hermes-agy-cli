@@ -194,6 +194,36 @@ class PureHelpers(unittest.TestCase):
         self.assertEqual(m._merge_part_usage([None, "bad"]), {})
         self.assertEqual(m._merge_part_usage([{"inputTokens": True, "outputTokens": float("inf")}]), {})
 
+    def test_shell_escapes_inside_tool_call_json_keep_the_call(self):
+        # Gemini writes shell escapes (`\$top`, the `'\''` quote idiom, regex `\s`) into JSON strings
+        # without doubling the backslash. Strict JSON rejects them; the call used to be dropped.
+        open_tag = "<" + "tool_call>"
+        close_tag = "</" + "tool_call>"
+        good = open_tag + json.dumps({"id": "c1", "type": "function",
+                                      "function": {"name": "terminal", "arguments": {"command": "echo a"}}}) + close_tag
+        cases = {
+            r'curl "$BASE/pullrequests?status=active&\$top=200"': r'curl \"$BASE/pullrequests?status=active&\$top=200\"',
+            "printf '\\''x'\\''": r"printf '\''x'\''",
+            r"grep -E '\s+v\d'": r"grep -E '\s+v\d'",
+            'tab\there "q" \\\\ \u00e9': r'tab\there \"q\" \\\\ \u00e9',
+        }
+        for expected, wire_value in cases.items():
+            with self.subTest(expected=expected):
+                bad = (open_tag + '{"id": "c2", "type": "function", "function": {"name": "terminal", '
+                       '"arguments": {"command": "' + wire_value + '"}}}' + close_tag)
+                calls, cleaned, malformed, stripped = m._extract_and_clean_tool_calls(good + "\n" + bad + "\n" + good)
+                self.assertEqual((malformed, cleaned, stripped), (0, "", False))
+                self.assertEqual([c.id for c in calls], ["c1", "c2", "c1"])
+                self.assertEqual(json.loads(calls[1].function.arguments)["command"], expected)
+
+        # Still malformed: a bad \u escape or broken structure is not guessed at.
+        for broken in (r'"bad \uZZZZ"', r'"x\"', '"unterminated'):
+            with self.subTest(broken=broken):
+                bad = (open_tag + '{"id": "c2", "type": "function", "function": {"name": "terminal", '
+                       '"arguments": {"command": ' + broken + '}}}' + close_tag)
+                calls, _, malformed, _ = m._extract_and_clean_tool_calls(good + bad)
+                self.assertEqual((malformed, [c.id for c in calls]), (1, ["c1"]))
+
     def test_extract_tool_calls_preserves_embedded_close_tags_nested_braces_and_prose(self):
         open_tag = "<" + "tool_call>"
         close_tag = "</" + "tool_call>"
