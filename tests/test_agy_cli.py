@@ -143,6 +143,122 @@ class PureHelpers(unittest.TestCase):
             parts.append(preamble)
             self.assertEqual(events, [("content", preamble)])
 
+    def test_leaked_prompt_envelope_is_stripped_without_hurting_ordinary_prose(self):
+        tool_block = '<tool_call>{"id":"env_1","type":"function","function":{"name":"skills_list","arguments":{}}}</tool_call>'
+        screenshot_payload = (
+            "</USER_REQUEST>\n"
+            "<ADDITIONAL_METADATA>\n"
+            "The current local time is: 2026-12-18T15:05:45-06:00.\n"
+            "</ADDITIONAL_METADATA>\n"
+            + tool_block
+        )
+        # Whole and 1-char-at-a-time streaming drop the envelope, keep the tool call, and do not mark dropped_pending.
+        for chunks in ([screenshot_payload], list(screenshot_payload)):
+            events = []
+            parts = m._LiveParts(events.append, "content")
+            for chunk in chunks:
+                parts.append(chunk)
+            parts.flush_pending()
+            self.assertEqual(events, [])
+            self.assertEqual("".join(parts), tool_block)
+            self.assertTrue(parts.stripped_envelope)
+            self.assertFalse(parts.dropped_pending)
+        self.assertEqual(m._strip_leaked_envelope(screenshot_payload), (tool_block, True))
+
+        # Leaked envelope followed by real prose keeps only the prose.
+        prose_payload = (
+            "</USER_REQUEST>\n"
+            "<ADDITIONAL_METADATA>\n"
+            "The current local time is: 2026-12-18T15:05:45-06:00.\n"
+            "</ADDITIONAL_METADATA>\n"
+            "Here is the answer."
+        )
+        events = []
+        parts = m._LiveParts(events.append, "content")
+        parts.append(prose_payload)
+        parts.flush_pending()
+        self.assertEqual(events, [("content", "Here is the answer.")])
+        self.assertTrue(parts.stripped_envelope)
+        self.assertEqual(m._strip_leaked_envelope(prose_payload), ("Here is the answer.", True))
+
+        # Sequential <ADDITIONAL_METADATA> + <USER_SETTINGS_CHANGE> blocks.
+        combo = (
+            "<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-18T15:05:45-06:00.\n</ADDITIONAL_METADATA>\n"
+            "<USER_SETTINGS_CHANGE>\nModel changed.\n</USER_SETTINGS_CHANGE>\n"
+            "Final text."
+        )
+        self.assertEqual(m._strip_leaked_envelope(combo), ("Final text.", True))
+        events = []
+        parts = m._LiveParts(events.append, "content")
+        parts.append(combo)
+        parts.flush_pending()
+        self.assertEqual(events, [("content", "Final text.")])
+        self.assertTrue(parts.stripped_envelope)
+
+        # Echoed user + <USER_REQUEST> continuation header before a tool call.
+        echo = (
+            "user\n<USER_REQUEST>\nContinue the same Hermes request using only these new tool results. Inside"
+            + tool_block
+        )
+        events = []
+        parts = m._LiveParts(events.append, "content")
+        parts.append(echo)
+        parts.flush_pending()
+        self.assertEqual(events, [])
+        self.assertEqual("".join(parts), tool_block)
+        self.assertTrue(parts.stripped_envelope)
+        self.assertEqual(m._strip_leaked_envelope(echo), (tool_block, True))
+
+        # Unclosed <ADDITIONAL_METADATA> at EOF and right before <tool_call>.
+        unclosed_eof = "<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-18T15:05:45-06:00.\n"
+        self.assertEqual(m._strip_leaked_envelope(unclosed_eof), ("", True))
+        events = []
+        parts = m._LiveParts(events.append, "content")
+        parts.append(unclosed_eof)
+        parts.flush_pending()
+        self.assertEqual(events, [])
+        self.assertTrue(parts.stripped_envelope)
+        self.assertFalse(parts.dropped_pending)
+
+        unclosed_before_tool = unclosed_eof + tool_block
+        self.assertEqual(m._strip_leaked_envelope(unclosed_before_tool), (tool_block, True))
+        events = []
+        parts = m._LiveParts(events.append, "content")
+        parts.append(unclosed_before_tool)
+        parts.flush_pending()
+        self.assertEqual(events, [])
+        self.assertEqual("".join(parts), tool_block)
+        self.assertTrue(parts.stripped_envelope)
+
+        # Ordinary prose and partial non-tool prefixes stay intact.
+        for safe in (
+            "The wrapper uses `<USER_REQUEST>` and `<ADDITIONAL_METADATA>` tags.",
+            "user",
+            "user_id = 1",
+            "user\nnormal line",
+            "<U",
+            "<A",
+        ):
+            events = []
+            parts = m._LiveParts(events.append, "content")
+            parts.append(safe)
+            parts.flush_pending()
+            self.assertEqual("".join(text for _, text in events), safe)
+            self.assertFalse(parts.stripped_envelope)
+            self.assertFalse(parts.dropped_pending)
+            self.assertEqual(m._strip_leaked_envelope(safe), (safe, False))
+
+        # Overlong unclosed <ADDITIONAL_METADATA> (>2048 chars) fails open and emits prose.
+        overlong = "<ADDITIONAL_METADATA>\n" + ("x" * (m._MAX_ENVELOPE_CHARS + 50))
+        events = []
+        parts = m._LiveParts(events.append, "content")
+        parts.append(overlong)
+        parts.flush_pending()
+        self.assertEqual("".join(text for _, text in events), overlong)
+        self.assertFalse(parts.stripped_envelope)
+        self.assertFalse(parts.dropped_pending)
+        self.assertEqual(m._strip_leaked_envelope(overlong), (overlong, False))
+
     def test_valid_tool_call_requires_and_strips_the_nonce(self):
         def call(args):
             return SimpleNamespace(function=SimpleNamespace(name="skills_list", arguments=json.dumps(args)))
@@ -523,6 +639,38 @@ class AgainstFakeAgent(unittest.TestCase):
         self.assertFalse(message.content)
         self.assertIn("Empty! Wait", message.reasoning_content)
         self.assertEqual(message.tool_calls[0].function.name, "skills_list")
+
+    def test_leaked_prompt_envelope_strips_content_and_does_not_park_session(self):
+        tools = [{"type": "function", "function": {"name": "skills_list", "description": "x",
+                                                   "parameters": {"type": "object", "properties": {}}}}]
+        for trigger, expected_id in (("LEAK_ENVELOPE", "env_1"), ("LEAK_ECHO_PROMPT", "echo_1")):
+            with self.assertLogs(m.logger, level="INFO") as captured:
+                chunks = list(self.client.chat.completions.create(
+                    model="gemini-4-neon", messages=[{"role": "user", "content": trigger}], tools=tools,
+                    stream=True, timeout=60, agy_session_scope="scope-leak"))
+            content = "".join((c.choices[0].delta.content or "") for c in chunks if c.choices)
+            self.assertEqual(content, "")
+            final = next(c for c in chunks if c.choices and c.choices[0].finish_reason)
+            self.assertEqual(final.choices[0].finish_reason, "tool_calls")
+            self.assertEqual(final.choices[0].delta.tool_calls[0].id, expected_id)
+            self.assertEqual(final.choices[0].delta.tool_calls[0].function.name, "skills_list")
+            self.assertIsNone(self.client._idle, f"{trigger} stream must not park contaminated session")
+            log_text = "\n".join(captured.output)
+            self.assertIn("stripped leaked Antigravity prompt envelope markup", log_text)
+            self.assertIn("not parking the agy session (the reply leaked Antigravity prompt envelope markup)", log_text)
+
+            with self.assertLogs(m.logger, level="INFO") as captured:
+                completion = self.client.chat.completions.create(
+                    model="gemini-4-neon", messages=[{"role": "user", "content": trigger}], tools=tools,
+                    timeout=60, agy_session_scope="scope-leak")
+            message = completion.choices[0].message
+            self.assertFalse(message.content)
+            self.assertEqual(message.tool_calls[0].id, expected_id)
+            self.assertEqual(message.tool_calls[0].function.name, "skills_list")
+            self.assertIsNone(self.client._idle, f"{trigger} non-stream must not park contaminated session")
+            log_text = "\n".join(captured.output)
+            self.assertIn("stripped leaked Antigravity prompt envelope markup", log_text)
+            self.assertIn("not parking the agy session (the reply leaked Antigravity prompt envelope markup)", log_text)
 
     def test_blank_line_hint_is_scoped_to_execute_code(self):
         log = Path(self.tmp) / "prompts.jsonl"

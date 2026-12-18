@@ -127,6 +127,18 @@ _SELF_TALK = re.compile(
     r"(?i)(?:empty!\s*wait\b|wait\s*[—–-]\s*(?:make sure|i\s+(?:should|must|need|shouldn't|don't)|"
     r"no,|don't output|do not output)|(?:don't|do not|must not|shouldn't|avoid)\s+output\s+extra\s+prose|"
     r"extra prose\s+(?:after|before)\s+`?<tool_call|designated\s+(?:execution|formatting)\s+(?:rules?|format|mode))")
+_ENVELOPE_CLOSE_USER = "</USER_REQUEST>"
+_ENVELOPE_OPEN_USER = "<USER_REQUEST>"
+_ENVELOPE_BLOCKS = (
+    ("<ADDITIONAL_METADATA>", "</ADDITIONAL_METADATA>"),
+    ("<USER_SETTINGS_CHANGE>", "</USER_SETTINGS_CHANGE>"),
+)
+_ENVELOPE_ECHO_PREFIXES = (
+    "Continue the same Hermes ",
+    "[agy-cli: ",
+    "Your previous reply produced no tool call Hermes could run:",
+)
+_MAX_ENVELOPE_CHARS = 2048
 _FALLBACK_ENV_ALLOWLIST = frozenset({
     "PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "TERM", "COLORTERM", "NO_COLOR",
     "FORCE_COLOR", "TZ", "TMPDIR", "TEMP", "TMP", "DISPLAY", "WAYLAND_DISPLAY",
@@ -246,6 +258,7 @@ class _Turn:
     raw_text: str = ""
     owned_parse: bool = False
     dropped_pending: bool = False
+    stripped_envelope: bool = False
     retry_notice: str = ""
 
 
@@ -1261,6 +1274,117 @@ def _strip_unfinished_tool_markup(text: str) -> str:
     return cleaned
 
 
+def _first_tool_match_pos(text: str, start: int) -> int:
+    for marker in _TOOL_MARK.finditer(text, start):
+        pos = marker.start()
+        state = _xml_tool_state(text, pos) if text[pos] == "<" else _bare_tool_state(text, pos)
+        if state == "match":
+            return pos
+    return -1
+
+
+def _leading_envelope_state(text: str) -> tuple[str, int]:
+    """Classify a leading Antigravity prompt envelope: ('match', end), ('prefix', 0), or ('none', 0)."""
+    idx = _skip_spaces(text, 0)
+    if idx == len(text):
+        return ("prefix", 0) if idx <= _MAX_PENDING_WS else ("none", 0)
+    if text[idx] not in ("<", "u"):
+        return ("none", 0)
+    if text.startswith(_ENVELOPE_CLOSE_USER, idx):
+        return ("match", idx + len(_ENVELOPE_CLOSE_USER))
+    if len(text) - idx < len(_ENVELOPE_CLOSE_USER) and _ENVELOPE_CLOSE_USER.startswith(text[idx:]):
+        return ("prefix", 0)
+    for open_tag, close_tag in _ENVELOPE_BLOCKS:
+        if text.startswith(open_tag, idx):
+            body_start = idx + len(open_tag)
+            close_pos = text.find(close_tag, body_start)
+            if close_pos >= 0 and close_pos + len(close_tag) - idx <= _MAX_ENVELOPE_CHARS:
+                return ("match", close_pos + len(close_tag))
+            tool_pos = _first_tool_match_pos(text, body_start)
+            if tool_pos >= 0 and tool_pos - idx <= _MAX_ENVELOPE_CHARS:
+                return ("match", tool_pos)
+            if len(text) - idx <= _MAX_ENVELOPE_CHARS:
+                return ("prefix", 0)
+            return ("none", 0)
+        if len(text) - idx < len(open_tag) and open_tag.startswith(text[idx:]):
+            return ("prefix", 0)
+    u = idx
+    had_user = False
+    if text.startswith("user", u):
+        after = u + 4
+        if after == len(text):
+            return ("prefix", 0)
+        if text[after] in ("\r", "\n"):
+            next_u = _skip_spaces(text, after)
+            if next_u - after > _MAX_PENDING_WS:
+                return ("none", 0)
+            if next_u == len(text):
+                return ("prefix", 0)
+            u = next_u
+            had_user = True
+        else:
+            return ("none", 0)
+    elif text[u] == "u":
+        return ("prefix", 0) if "user".startswith(text[u:]) else ("none", 0)
+    if text.startswith(_ENVELOPE_OPEN_USER, u):
+        body_start = u + len(_ENVELOPE_OPEN_USER)
+        close_pos = text.find(_ENVELOPE_CLOSE_USER, body_start)
+        if close_pos >= 0 and close_pos + len(_ENVELOPE_CLOSE_USER) - idx <= _MAX_ENVELOPE_CHARS:
+            return ("match", close_pos + len(_ENVELOPE_CLOSE_USER))
+        body = text[body_start:].lstrip()
+        tool_pos = _first_tool_match_pos(text, body_start)
+        if (tool_pos >= 0 and tool_pos - idx <= _MAX_ENVELOPE_CHARS
+                and (had_user or body.startswith(_ENVELOPE_ECHO_PREFIXES))):
+            return ("match", tool_pos)
+        if len(text) - idx <= _MAX_ENVELOPE_CHARS:
+            return ("prefix", 0)
+        return ("none", 0)
+    if len(text) - u < len(_ENVELOPE_OPEN_USER) and _ENVELOPE_OPEN_USER.startswith(text[u:]):
+        return ("prefix", 0)
+    return ("none", 0)
+
+
+def _is_unclosed_envelope_at_eof(text: str, *, after_envelope: bool = False) -> bool:
+    stripped = text.lstrip()
+    if not stripped:
+        return after_envelope
+    if stripped.startswith("<ADDITIONAL_METADATA>") and (after_envelope or "The current local time is:" in stripped):
+        return True
+    if stripped.startswith("<USER_SETTINGS_CHANGE>") and after_envelope:
+        return True
+    rest = stripped
+    if rest.startswith("user"):
+        after = 4
+        if after < len(rest) and rest[after] in ("\r", "\n"):
+            rest = rest[after:].lstrip()
+        else:
+            return False
+    if rest.startswith(_ENVELOPE_OPEN_USER):
+        body = rest[len(_ENVELOPE_OPEN_USER):].lstrip()
+        if body.startswith(_ENVELOPE_ECHO_PREFIXES):
+            return True
+    return False
+
+
+def _strip_leaked_envelope(text: str) -> tuple[str, bool]:
+    if not text:
+        return ("", False)
+    remaining = text
+    stripped = False
+    while remaining:
+        state, end = _leading_envelope_state(remaining)
+        if state == "match":
+            stripped = True
+            remaining = remaining[end:]
+            continue
+        break
+    if _is_unclosed_envelope_at_eof(remaining, after_envelope=stripped):
+        return ("", True)
+    if stripped:
+        remaining = remaining.lstrip()
+    return (remaining, stripped)
+
+
 class _LiveParts(list):
     """Emit ordinary chunks immediately; hold only confirmed tool protocol for the parser."""
 
@@ -1272,6 +1396,7 @@ class _LiveParts(list):
         self.pending = ""
         self.diverted = False
         self.dropped_pending = False
+        self.stripped_envelope = False
         self._emitted_chars = 0
 
     def _send(self, text: str) -> None:
@@ -1296,6 +1421,21 @@ class _LiveParts(list):
             return super().append(text)
         text = self.pending + text
         self.pending = ""
+        if self.field == "content" and self._emitted_chars == 0:
+            while text:
+                state, end = _leading_envelope_state(text)
+                if state == "match":
+                    self.stripped_envelope = True
+                    text = text[end:]
+                    continue
+                if state == "prefix":
+                    self.pending = text
+                    return
+                break
+            if self.stripped_envelope:
+                text = text.lstrip()
+                if not text:
+                    return
         for marker in _TOOL_MARK.finditer(text):
             pos = marker.start()
             state = _xml_tool_state(text, pos) if text[pos] == "<" else _bare_tool_state(text, pos)
@@ -1315,7 +1455,15 @@ class _LiveParts(list):
         text, self.pending = self.pending, ""
         if not text:
             return
-        if text.startswith("<"):
+        if self.field == "content" and self._emitted_chars == 0:
+            if _is_unclosed_envelope_at_eof(text, after_envelope=self.stripped_envelope):
+                self.stripped_envelope = True
+                return
+            if self.stripped_envelope:
+                text = text.lstrip()
+                if not text:
+                    return
+        if text.startswith("<") and _xml_tool_state(text, 0) == "prefix":
             if len(text) > 1 and not (text.startswith(_XML_OPEN) and not text[len(_XML_OPEN):].strip()):
                 self.dropped_pending = True
                 return
@@ -2659,6 +2807,7 @@ class AgyACPClient(ACPClient):
             if live_text is not None:
                 live_text.flush_pending()
                 turn.dropped_pending = live_text.dropped_pending
+                turn.stripped_envelope = live_text.stripped_envelope
             if live_reasoning is not None:
                 live_reasoning.flush_pending()
             turn.result = dict(result) if isinstance(result, dict) else {}
@@ -2791,6 +2940,7 @@ class AgyACPClient(ACPClient):
         turn.owned_parse = True
         first_usage: Any = None  # set once the in-session retry has run
         fallback: Any = None  # the first, empty completion, returned as before if the retry fails
+        session_envelope_stripped = False
         while True:
             token = _TURN.set(turn)
             turn_started = time.perf_counter()
@@ -2821,7 +2971,13 @@ class AgyACPClient(ACPClient):
                 completion.usage = _usage(turn.result.get("usage"))
                 choice = completion.choices[0]
                 message = choice.message
-                calls, cleaned_content, malformed_count, extra_stripped = _extract_and_clean_tool_calls(turn.raw_text)
+                raw_text, raw_env_stripped = _strip_leaked_envelope(turn.raw_text)
+                calls, cleaned_content, malformed_count, extra_stripped = _extract_and_clean_tool_calls(raw_text)
+                cleaned_content, cleaned_env_stripped = _strip_leaked_envelope(cleaned_content)
+                envelope_stripped = turn.stripped_envelope or raw_env_stripped or cleaned_env_stripped
+                if envelope_stripped:
+                    session_envelope_stripped = True
+                    logger.warning("%s stripped leaked Antigravity prompt envelope markup from reply content.", self.label)
                 if malformed_count:
                     logger.warning("%s dropped %d malformed tool call block(s).", self.label, malformed_count)
                 unfinished_stripped = turn.dropped_pending or extra_stripped
@@ -2852,7 +3008,7 @@ class AgyACPClient(ACPClient):
                         logger.warning("%s dropped tool call %r (%s).", self.label, safe_name, reason)
                 # Malformed or unfinished markup is the model's own only if it carries a session nonce
                 # that is neither in the prose nor in a parsed call.
-                authored_markup = (_nonce_marks(turn.raw_text, session_nonces) - call_marks
+                authored_markup = (_nonce_marks(raw_text, session_nonces) - call_marks
                                    - _nonce_marks(cleaned_content, session_nonces)) > 0
                 if (malformed_count or unfinished_stripped) and not authored_markup:
                     silent += 1
@@ -2883,6 +3039,7 @@ class AgyACPClient(ACPClient):
                                          f"None of it ran. Continue the same Hermes request. {_REISSUE_GUARD}")
                     turn.images = []
                     turn.dropped_pending = False
+                    turn.stripped_envelope = False
                     continue
                 limit = max_tool_calls()
                 if len(valid) > limit:
@@ -2919,6 +3076,8 @@ class AgyACPClient(ACPClient):
                     blocked = f"the reply ended with finish reason {raw_finish!r}"
                 elif silent:
                     blocked = "dropped tool markup carries no nonce of this session, so agy would hold a call Hermes never saw"
+                elif session_envelope_stripped:
+                    blocked = "the reply leaked Antigravity prompt envelope markup"
                 elif not (can_park_tools or can_park_final):
                     blocked = ("the tool call ids are missing or repeated" if valid
                                else "the reply had no usable tool call or text" + (f" ({discarded})" if discarded else ""))

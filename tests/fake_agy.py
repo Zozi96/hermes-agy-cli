@@ -219,6 +219,18 @@ for line in sys.stdin:
             update("agent_message_chunk", xml_call(tool_call("skills_list", {})))
             result(mid)
             continue
+        if "LEAK_ENVELOPE" in text:
+            update("agent_message_chunk", "</USER_REQUEST>\n<ADDITIONAL_METADATA>\n")
+            update("agent_message_chunk", "The current local time is: 2026-12-18T15:05:45-06:00.\n")
+            update("agent_message_chunk", "</ADDITIONAL_METADATA>\n")
+            update("agent_message_chunk", xml_call(tool_call("skills_list", {}, "env_1")))
+            result(mid)
+            continue
+        if "LEAK_ECHO_PROMPT" in text:
+            update("agent_message_chunk", "user\n<USER_REQUEST>\nContinue the same Hermes request using only these new tool results. Inside")
+            update("agent_message_chunk", xml_call(tool_call("skills_list", {}, "echo_1")))
+            result(mid)
+            continue
         if "PROSE_WITH_TOOL_TERMS" in text:
             update("agent_message_chunk", "Audit summary: ")
             update("agent_message_chunk", "the client closes without `tool_calls` in the system prompt ")
