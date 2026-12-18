@@ -8,6 +8,7 @@ hermes-agent checkout or install dir when it is not importable already:
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import importlib.util
 import json
@@ -379,7 +380,7 @@ class PureHelpers(unittest.TestCase):
 
 class AgainstFakeAgent(unittest.TestCase):
     def setUp(self):
-        self.tmp = self.enterContext(tempfile.TemporaryDirectory())
+        self.tmp = self.enterContext(tempfile.TemporaryDirectory(ignore_cleanup_errors=True))
         self.pidfile = os.path.join(self.tmp, "helper.pid")
         self._env = {k: os.environ.get(k) for k in ("OPENAI_API_KEY", "FAKE_AGY_CHILD_PIDFILE", "FAKE_AGY_HANG",
                                                  "FAKE_AGY_MAX_BYTES", "FAKE_AGY_PROMPT_LOG", "FAKE_AGY_MODE",
@@ -994,6 +995,10 @@ class AgainstFakeAgent(unittest.TestCase):
         while self.client._idle is not None and time.monotonic() < deadline:
             time.sleep(0.05)
         self.assertIsNone(self.client._idle)
+        # Wait for the helper to actually exit: on Windows a still-running
+        # child keeps the temp dir locked and teardown cleanup fails.
+        helper = int(Path(self.pidfile).read_text())
+        self.assertTrue(_wait_dead(helper), f"helper {helper} survived idle expiry")
 
     def test_cancel_and_close_drain_a_parked_child_and_helper(self):
         for action in ("cancel", "close"):
@@ -1575,7 +1580,7 @@ class AccountUsageAndStreamingDecision(unittest.TestCase):
 
     def test_profile_hook_hashes_the_scoped_conversation_without_leaking_ids(self):
         module = profile_module()
-        home = self.enterContext(tempfile.TemporaryDirectory())
+        home = self.enterContext(tempfile.TemporaryDirectory(ignore_cleanup_errors=True))
         session_id = "physical-conversation-id"
         with mock.patch("hermes_constants.get_hermes_home", return_value=home):
             extra, top_level = module.agy_cli.build_api_kwargs_extras(
@@ -1592,9 +1597,9 @@ class AccountUsageAndStreamingDecision(unittest.TestCase):
 
     def test_real_agent_perform_api_call_streams_before_completion_with_fake_acp(self):
         module = profile_module()
-        home = self.enterContext(tempfile.TemporaryDirectory())
-        runtime = self.enterContext(tempfile.TemporaryDirectory())
-        state_dir = self.enterContext(tempfile.TemporaryDirectory())
+        home = self.enterContext(tempfile.TemporaryDirectory(ignore_cleanup_errors=True))
+        runtime = self.enterContext(tempfile.TemporaryDirectory(ignore_cleanup_errors=True))
+        state_dir = self.enterContext(tempfile.TemporaryDirectory(ignore_cleanup_errors=True))
         sentinel = Path(runtime) / "release-host-stream"
         clean = dict(os.environ)
         for key in list(clean):
@@ -1667,7 +1672,7 @@ class IsolationHygieneAndIntegration(unittest.TestCase):
     )
 
     def setUp(self):
-        self.tmp = self.enterContext(tempfile.TemporaryDirectory())
+        self.tmp = self.enterContext(tempfile.TemporaryDirectory(ignore_cleanup_errors=True))
 
     @staticmethod
     def _encode_pb_entries(entries: list[tuple[str, bytes]]) -> bytes:
@@ -1897,10 +1902,14 @@ class IsolationHygieneAndIntegration(unittest.TestCase):
         (app_dir / "annotations" / f"{sid}.pbtxt").write_text("a", encoding="utf-8")
         (app_dir / "annotations" / f"{other}.pbtxt").write_text("b", encoding="utf-8")
         db_path = app_dir / "conversation_summaries.db"
-        with sqlite3.connect(str(db_path)) as conn:
-            conn.execute("CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT)")
-            conn.execute("INSERT INTO conversation_summaries VALUES (?, ?)", (sid, "drop"))
-            conn.execute("INSERT INTO conversation_summaries VALUES (?, ?)", (other, "keep"))
+        # closing() actually closes (a bare `with connect()` only commits, and
+        # the open handle then blocks temp-dir cleanup on Windows); the inner
+        # `with conn` keeps the original commit-on-exit semantics.
+        with contextlib.closing(sqlite3.connect(str(db_path))) as conn:
+            with conn:
+                conn.execute("CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT)")
+                conn.execute("INSERT INTO conversation_summaries VALUES (?, ?)", (sid, "drop"))
+                conn.execute("INSERT INTO conversation_summaries VALUES (?, ?)", (other, "keep"))
         pb_path = app_dir / "jetbox_summaries_proto.pb"
         pb_path.write_bytes(self._encode_pb_entries([(sid, b"drop"), (other, b"keep")]))
 
@@ -1917,7 +1926,7 @@ class IsolationHygieneAndIntegration(unittest.TestCase):
         self.assertFalse((app_dir / "annotations" / f"{sid}.pbtxt").exists())
         self.assertTrue((app_dir / "conversations" / f"{other}.db").exists())
         self.assertTrue((app_dir / "brain" / other).exists())
-        with sqlite3.connect(str(db_path)) as conn:
+        with contextlib.closing(sqlite3.connect(str(db_path))) as conn:
             rows = conn.execute("SELECT conversation_id FROM conversation_summaries").fetchall()
         self.assertEqual(rows, [(other,)])
         self.assertEqual(pb_path.read_bytes(), self._encode_pb_entries([(other, b"keep")]))
