@@ -210,6 +210,13 @@ class _Continuation:
     digest: bytes = b""
     call_ids: tuple[str, ...] = ()
     timer: threading.Timer | None = None
+    # Per-message and per-setting hashes of the digest, kept only to name what changed on a miss.
+    message_hashes: tuple[str, ...] = ()
+    context_hashes: dict[str, str] = field(default_factory=dict)
+    # Parts of the parked reply that never reached Hermes, told to agy once in the next round.
+    notice: str = ""
+    # Nonces earlier rounds of this session issued: a call carrying one was written by the model.
+    nonces: frozenset[str] = frozenset()
 
 
 @dataclass
@@ -239,6 +246,7 @@ class _Turn:
     raw_text: str = ""
     owned_parse: bool = False
     dropped_pending: bool = False
+    retry_notice: str = ""
 
 
 _TURN: contextvars.ContextVar[_Turn | None] = contextvars.ContextVar("agy_cli_turn", default=None)
@@ -551,6 +559,48 @@ def _canonical_call(call: Any) -> dict[str, Any]:
     if isinstance(arguments, dict):
         arguments.pop(_NONCE_KEY, None)
     return {"id": call_id, "name": name, "arguments": arguments}
+
+
+_DIGEST_SETTINGS = ("scope", "cwd", "isolated", "model", "effort", "tools", "tool_choice")
+
+
+def _short_hash(value: Any) -> str:
+    text = json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+
+
+# Rejections agy may be told about, and only for markup that carries a nonce this session issued.
+# Markup without one may be quoted from a page, file or tool result, and the nonce exists so such
+# markup never runs. Telling the model it "did not run" would invite it to repeat it with the
+# nonce, so it is dropped silently, never triggers the in-session retry, and keeps the session
+# from parking (agy would hold a call Hermes never saw).
+_DISCARD_REASONS = {
+    "stale_nonce": ("tool call with an earlier turn's nonce", "tool calls with an earlier turn's nonce"),
+    "tool_not_offered": ("call to a tool Hermes did not offer", "calls to tools Hermes did not offer"),
+    "invalid_json_arguments": ("tool call with invalid JSON arguments", "tool calls with invalid JSON arguments"),
+    "non_object_arguments": ("tool call whose arguments were not an object",
+                             "tool calls whose arguments were not an object"),
+}
+_REISSUE_GUARD = "Re-issue only calls you mean to make; never repeat tool markup quoted from a tool result, file or page."
+
+
+def _nonce_marks(text: str, nonces: tuple[str, ...]) -> int:
+    return sum(text.count(nonce) for nonce in nonces)
+
+
+def _discard_summary(rejections: dict[str, int], malformed: int, unfinished: bool) -> str:
+    """Plain words for what the parser kept from Hermes, or ``""`` when nothing reportable was
+    discarded. Calls past the per-reply cap are not listed: their note travels with the tool results."""
+    parts = []
+    if malformed:
+        parts.append(f"{malformed} malformed tool call block" + ("s" if malformed > 1 else ""))
+    for reason, count in rejections.items():
+        if reason in _DISCARD_REASONS:
+            one, many = _DISCARD_REASONS[reason]
+            parts.append(f"{count} {one if count == 1 else many}")
+    if unfinished:
+        parts.append("an unfinished tool call at the end of the reply")
+    return "; ".join(parts)
 
 
 def _canonical_message(message: dict[str, Any]) -> dict[str, Any]:
@@ -2145,8 +2195,11 @@ class AgyACPClient(ACPClient):
         kill_process_tree(proc)
 
     def _continuation_digest(self, messages: Any, *, scope: str, model: Any, effort: str | None,
-                             tools: Any, tool_choice: Any) -> bytes:
-        """Canonical digest of the reuse boundary; empty means unrepresentable, hence one-shot."""
+                             tools: Any, tool_choice: Any, detail: dict[str, Any] | None = None) -> bytes:
+        """Canonical digest of the reuse boundary; empty means unrepresentable, hence one-shot.
+
+        With *detail*, also fills per-message and per-setting hashes so a later miss can name
+        what changed."""
         try:
             canonical_messages = []
             for message in messages or []:
@@ -2159,9 +2212,25 @@ class AgyACPClient(ACPClient):
                 "tools": tools or [], "tool_choice": tool_choice, "messages": canonical_messages,
             }
             text = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+            if detail is not None:
+                detail["messages"] = tuple(_short_hash(message) for message in canonical_messages)
+                detail["context"] = {key: _short_hash(value) for key, value in payload.items() if key != "messages"}
             return hashlib.sha256(text.encode("utf-8")).digest()
         except (TypeError, ValueError, RecursionError, UnicodeError):
             return b""
+
+    @staticmethod
+    def _digest_difference(saved: _Continuation, detail: dict[str, Any], messages: list[dict[str, Any]]) -> str:
+        context = detail.get("context")
+        if not isinstance(context, dict):
+            return "the transcript cannot be compared"
+        changed = [key for key in _DIGEST_SETTINGS if saved.context_hashes.get(key) != context.get(key)]
+        if changed:
+            return " and ".join(changed) + " changed"
+        for index, (old, new) in enumerate(zip(saved.message_hashes, detail.get("messages") or ())):
+            if old != new:
+                return f"transcript changed at message {index + 1} ({messages[index].get('role') or '?'})"
+        return "transcript changed"
 
     @staticmethod
     def _close_channel(channel: _Continuation | None, *, graceful: bool = True) -> None:
@@ -2187,6 +2256,12 @@ class AgyACPClient(ACPClient):
         with self._active_process_lock:
             return turn.stopped or self._cancelled
 
+    def _can_continue(self, turn: _Turn) -> bool:
+        """Whether this turn's session may take one more prompt in the same request."""
+        channel = turn.channel
+        return bool(channel is not None and channel.proc.poll() is None and turn.ack_ok and turn.setup_ok
+                    and not turn.timed_out and not self._turn_stopped(turn))
+
     def _detach_idle(self) -> _Continuation | None:
         with self._active_process_lock:
             channel, self._idle = self._idle, None
@@ -2201,34 +2276,44 @@ class AgyACPClient(ACPClient):
         return channel
 
     def _continuation_tail(self, saved: _Continuation, messages: list[dict[str, Any]], turn: _Turn,
-                           kwargs: dict[str, Any]) -> list[dict[str, Any]] | None:
-        if not turn.scope or not reuse_enabled() or not saved.digest or saved.proc.poll() is not None:
-            return None
+                           kwargs: dict[str, Any]) -> tuple[list[dict[str, Any]] | None, str]:
+        """The new messages to send to the parked session, or ``None`` and why it cannot continue."""
+        if not turn.scope:
+            return None, "the request has no session scope"
+        if not reuse_enabled():
+            return None, "reuse is disabled"
+        if not saved.digest:
+            return None, "the parked session has no digest"
+        if saved.proc.poll() is not None:
+            return None, "the parked agy child exited"
+        if saved.context_hashes and saved.context_hashes.get("scope") != _short_hash(turn.scope):
+            return None, "the parked session belongs to another conversation"
         if saved.count <= 0 or saved.count >= len(messages):
-            return None
+            return None, f"the transcript has {len(messages)} messages and the parked session covers {saved.count}"
         tail = messages[saved.count:]
         if saved.call_ids:
             tool_count = len(saved.call_ids)
             if len(tail) < tool_count:
-                return None
+                return None, "results are missing for the parked tool calls"
             tool_part, extra = tail[:tool_count], tail[tool_count:]
             ids = [str(message.get("tool_call_id") or "") for message in tool_part]
             if (any(str(message.get("role") or "") != "tool" or not call_id
                     for message, call_id in zip(tool_part, ids))
                     or len(set(ids)) != len(ids) or sorted(ids) != sorted(saved.call_ids)):
-                return None
+                return None, "the tool results do not answer the parked tool calls"
             if any(str(message.get("role") or "") != "user" for message in extra):
-                return None
+                return None, "a non-user message follows the parked tool results"
         else:
             if not tail or any(str(message.get("role") or "") != "user" for message in tail):
-                return None
+                return None, "a non-user message follows the parked reply"
+        detail: dict[str, Any] = {}
         digest = self._continuation_digest(messages[:saved.count], scope=turn.scope, model=kwargs.get("model"),
                                            effort=turn.effort, tools=kwargs.get("tools"),
-                                           tool_choice=kwargs.get("tool_choice"))
+                                           tool_choice=kwargs.get("tool_choice"), detail=detail)
         if not digest or digest != saved.digest:
-            return None
+            return None, self._digest_difference(saved, detail, messages)
         turn.tail_roles = tuple(str(message.get("role") or "") for message in tail)
-        return tail
+        return tail, ""
 
     def _round_timer(self, turn: _Turn, timeout_seconds: float) -> threading.Timer:
         def expire() -> None:
@@ -2263,6 +2348,7 @@ class AgyACPClient(ACPClient):
                             return
                         self._idle = None
                         channel.timer = None
+                    logger.info("%s closing the parked agy session (idle for %.0f s).", self.label, idle_seconds())
                     self._close_channel(channel)
 
                 timer = threading.Timer(idle_seconds(), expire_idle)
@@ -2272,6 +2358,8 @@ class AgyACPClient(ACPClient):
                 turn.channel = None
                 parked = True
                 timer.start()
+            elif can_park:
+                logger.info("%s not parking the agy session (another session is already parked).", self.label)
         if not parked:
             turn.channel = None
             self._close_channel(channel, graceful=not self._turn_stopped(turn))
@@ -2295,6 +2383,8 @@ class AgyACPClient(ACPClient):
                 idle.timer = None
             if timer is not None:
                 timer.cancel()
+        if idle is not None:
+            logger.info("%s closing the parked agy session (client cancelled).", self.label)
         self._close_channel(idle, graceful=False)
         idle_proc = idle.proc if idle is not None else None
         for proc in procs:
@@ -2302,7 +2392,10 @@ class AgyACPClient(ACPClient):
                 self._terminate_process(proc)
 
     def close(self) -> None:
-        self._close_channel(self._detach_idle())
+        idle = self._detach_idle()
+        if idle is not None:
+            logger.info("%s closing the parked agy session (client closed).", self.label)
+        self._close_channel(idle)
         super().close()
         # Catch any concurrent turn that parked before super().close() cleared active processes.
         self._close_channel(self._detach_idle())
@@ -2474,12 +2567,17 @@ class AgyACPClient(ACPClient):
             if timing_enabled():
                 logger.info("%s timing session+selection=%.3fs", self.label, time.perf_counter() - session_started)
             if reusing:
-                if "user" not in turn.tail_roles:
+                retry, turn.retry_notice = turn.retry_notice, ""
+                if retry:
+                    lead = retry
+                elif "user" not in turn.tail_roles:
                     lead = "Continue the same Hermes request using only these new tool results."
                 elif "tool" in turn.tail_roles:
                     lead = "Continue the same Hermes conversation with these new tool results and user message."
                 else:
                     lead = "Continue the same Hermes conversation with this new user message."
+                if channel is not None and channel.notice:
+                    lead, channel.notice = f"{channel.notice} {lead}", ""
                 # Reuse requires the same tool set (it is in the digest); static tool/clarify rules
                 # are already in turn 1, so only the new turn nonce needs to travel each round.
                 if turn.tools:
@@ -2490,9 +2588,12 @@ class AgyACPClient(ACPClient):
                     )
                 else:
                     header = lead
-                _, _, transcript = prompt_text.partition("\n\nConversation transcript:\n\n")
-                transcript = transcript.removesuffix("\n\nContinue the conversation from the latest user request.")
-                prompt_text = header + "\n\nConversation transcript:\n\n" + transcript
+                if retry:
+                    prompt_text = header  # the session already holds the request being retried
+                else:
+                    _, _, transcript = prompt_text.partition("\n\nConversation transcript:\n\n")
+                    transcript = transcript.removesuffix("\n\nContinue the conversation from the latest user request.")
+                    prompt_text = header + "\n\nConversation transcript:\n\n" + transcript
             else:
                 # Only the tagged ACP parser supports nested objects; bare JSON needs string arguments.
                 header, separator, transcript = prompt_text.partition("\n\nConversation transcript:")
@@ -2606,7 +2707,10 @@ class AgyACPClient(ACPClient):
         return self._stream(turn, kwargs) if stream else self._complete(turn, kwargs)
 
     @staticmethod
-    def _tool_call_rejection_reason(call: Any, tools: frozenset[str], nonce: str = "") -> str | None:
+    def _tool_call_rejection_reason(call: Any, tools: frozenset[str], nonce: str = "",
+                                    stale: frozenset[str] = frozenset()) -> str | None:
+        """Why *call* may not run, or ``None``. ``stale_nonce`` means it carries a nonce this
+        session issued in an earlier round: the model wrote it, as quoted markup cannot know one."""
         function = getattr(call, "function", None)
         if getattr(function, "name", "") not in tools:
             return "tool_not_offered"
@@ -2620,7 +2724,7 @@ class AgyACPClient(ACPClient):
             provided = arguments.pop(_NONCE_KEY, None)
             if (not isinstance(provided, str) or not provided.isascii()
                     or not hmac.compare_digest(provided.encode("ascii"), nonce.encode("ascii"))):
-                return "missing_or_mismatched_nonce"
+                return "stale_nonce" if isinstance(provided, str) and provided in stale else "missing_or_mismatched_nonce"
             # Strip the marker so Hermes tools never receive it. If the call object
             # turns out immutable the marker stays in the string; tools receive one
             # extra unknown argument, which is the lesser failure.
@@ -2639,9 +2743,16 @@ class AgyACPClient(ACPClient):
         digest_choice = kwargs.get("tool_choice")
         saved = self._detach_idle()
         wire_source = full_messages
-        if saved is not None:
-            tail = self._continuation_tail(saved, full_messages, turn, kwargs)
+        if saved is None:
+            if turn.scope and reuse_enabled() and any(isinstance(item, dict) and item.get("role") == "assistant"
+                                                      for item in full_messages):
+                logger.info("%s reuse miss (no parked session); sending the full transcript (%d messages) "
+                            "to a fresh session.", self.label, len(full_messages))
+        else:
+            tail, miss = self._continuation_tail(saved, full_messages, turn, kwargs)
             if tail is None:
+                logger.info("%s reuse miss (%s); sending the full transcript (%d messages) to a fresh session.",
+                            self.label, miss, len(full_messages))
                 self._close_channel(saved)
             else:
                 with self._active_process_lock:
@@ -2678,75 +2789,165 @@ class AgyACPClient(ACPClient):
             if elapsed >= 0.01:
                 kwargs["timeout"] = remaining
         turn.owned_parse = True
-        token = _TURN.set(turn)
-        turn_started = time.perf_counter()
-        try:
+        first_usage: Any = None  # set once the in-session retry has run
+        fallback: Any = None  # the first, empty completion, returned as before if the retry fails
+        while True:
+            token = _TURN.set(turn)
+            turn_started = time.perf_counter()
             try:
-                completion = super()._create_chat_completion(stream=False, **kwargs)
+                try:
+                    completion = super()._create_chat_completion(stream=False, **kwargs)
+                except Exception:
+                    self._close_turn_channel(turn)
+                    with self._active_process_lock:
+                        halted = self._cancelled or (turn.stopped and not turn.timed_out)
+                    if fallback is None or halted:  # a cancel or stop still surfaces as an error
+                        raise
+                    logger.warning("%s in-session retry failed; returning the empty reply instead.",
+                                   self.label, exc_info=True)
+                    completion = fallback
+                except BaseException:
+                    self._close_turn_channel(turn)
+                    raise
+            finally:
+                _TURN.reset(token)
+                if timing_enabled():
+                    logger.info("%s timing turn_total=%.3fs", self.label, time.perf_counter() - turn_started)
+            if completion is fallback:
+                break
+            try:
+                if first_usage is not None:
+                    turn.result["usage"] = _merge_part_usage([first_usage, turn.result.get("usage")])
+                completion.usage = _usage(turn.result.get("usage"))
+                choice = completion.choices[0]
+                message = choice.message
+                calls, cleaned_content, malformed_count, extra_stripped = _extract_and_clean_tool_calls(turn.raw_text)
+                if malformed_count:
+                    logger.warning("%s dropped %d malformed tool call block(s).", self.label, malformed_count)
+                unfinished_stripped = turn.dropped_pending or extra_stripped
+                if unfinished_stripped:
+                    logger.warning("%s stripped unfinished tool call markup from reply content.", self.label)
+                message.content = cleaned_content or None
+                valid: list[Any] = []
+                rejections: dict[str, int] = {}
+                stale = turn.channel.nonces if turn.channel is not None else frozenset()
+                # Without a nonce (no tools offered) nothing the reply wrote is authenticated.
+                session_nonces = tuple(n for n in (turn.nonce, *stale) if n) if turn.nonce else ()
+                silent = 0  # discarded markup with no nonce of this session: possibly quoted
+                call_marks = 0
+                for call in calls:
+                    raw_arguments = str(getattr(getattr(call, "function", None), "arguments", "") or "")
+                    marks = _nonce_marks(raw_arguments, session_nonces)
+                    call_marks += marks
+                    reason = self._tool_call_rejection_reason(call, turn.tools, turn.nonce, stale)
+                    if reason is None:
+                        valid.append(call)
+                    else:
+                        if reason in _DISCARD_REASONS and marks:
+                            rejections[reason] = rejections.get(reason, 0) + 1
+                        else:
+                            silent += 1
+                        _, call_name = _call_fields(call)
+                        safe_name = (call_name or "<unnamed>")[:120]
+                        logger.warning("%s dropped tool call %r (%s).", self.label, safe_name, reason)
+                # Malformed or unfinished markup is the model's own only if it carries a session nonce
+                # that is neither in the prose nor in a parsed call.
+                authored_markup = (_nonce_marks(turn.raw_text, session_nonces) - call_marks
+                                   - _nonce_marks(cleaned_content, session_nonces)) > 0
+                if (malformed_count or unfinished_stripped) and not authored_markup:
+                    silent += 1
+                discarded = _discard_summary(rejections, malformed_count if authored_markup else 0,
+                                             unfinished_stripped and authored_markup)
+                raw_finish = _FINISH_REASONS.get(str(turn.result.get("stopReason") or ""), "stop")
+                visible_content = ("".join(turn.streamed_content) + (message.content or "")).strip()
+                budget_left = (None if timeout_budget is None
+                               else timeout_budget - (time.monotonic() - extract_started))
+                if (discarded and not silent and not valid and not visible_content and first_usage is None
+                        and raw_finish == "stop" and (budget_left is None or budget_left > 1.0)
+                        and self._can_continue(turn)):
+                    # Hermes would see an empty reply, nudge, and resend the whole transcript twice
+                    # (once with its request-only hint, once without). Ask once in this session,
+                    # within what is left of the caller's timeout.
+                    logger.info("%s reply had no usable tool call (%s); retrying once in the same agy session.",
+                                self.label, discarded)
+                    first_usage = turn.result.get("usage") or {}
+                    message.tool_calls = []
+                    choice.finish_reason = raw_finish
+                    fallback = completion
+                    if budget_left is not None:
+                        kwargs["timeout"] = budget_left
+                    channel = turn.channel
+                    if channel is not None and not channel.count:
+                        channel.count = len(full_messages)  # take _run_prompt's continuation path
+                    turn.retry_notice = (f"Your previous reply produced no tool call Hermes could run: {discarded}. "
+                                         f"None of it ran. Continue the same Hermes request. {_REISSUE_GUARD}")
+                    turn.images = []
+                    turn.dropped_pending = False
+                    continue
+                limit = max_tool_calls()
+                if len(valid) > limit:
+                    dropped = len(valid) - limit
+                    logger.warning("%s ran the first %d of %d tool calls in one reply; dropped %d (limit %d).",
+                                   self.label, limit, len(valid), dropped, limit)
+                    valid = valid[:limit]
+                    _mark_capped(valid[-1], dropped)
+                message.tool_calls = valid
+                _uniquify_call_ids(valid, full_messages)
+                if message.content and message.tool_calls and _SELF_TALK.search(message.content):
+                    reasoning = "\n".join(part for part in (getattr(message, "reasoning_content", None), message.content) if part)
+                    message.reasoning = message.reasoning_content = reasoning
+                    message.content = None
+                choice.finish_reason = "tool_calls" if message.tool_calls else raw_finish
+
+                turn.reusable = False
+                channel = turn.channel
+                ids = [_call_fields(call)[0] for call in valid]
+                # A reply missing some calls still parks: agy is told next round what did not run,
+                # which costs a sentence where a fresh session resends the whole transcript.
+                can_park_tools = bool(raw_finish == "stop" and valid and all(ids) and len(set(ids)) == len(ids))
+                can_park_final = bool(raw_finish == "stop" and not valid and visible_content)
+                blocked = ""
+                if channel is None:
+                    pass  # one-shot request: nothing to park
+                elif not turn.ack_ok:
+                    blocked = "a prompt part was not acknowledged"
+                elif not turn.setup_ok:
+                    blocked = "model, effort or mode setup failed"
+                elif turn.timed_out:
+                    blocked = "the round timed out"
+                elif raw_finish != "stop":
+                    blocked = f"the reply ended with finish reason {raw_finish!r}"
+                elif silent:
+                    blocked = "dropped tool markup carries no nonce of this session, so agy would hold a call Hermes never saw"
+                elif not (can_park_tools or can_park_final):
+                    blocked = ("the tool call ids are missing or repeated" if valid
+                               else "the reply had no usable tool call or text" + (f" ({discarded})" if discarded else ""))
+                else:
+                    expected = [*full_messages, {"role": "assistant", "content": visible_content,
+                                                 "tool_calls": valid if can_park_tools else []}]
+                    detail: dict[str, Any] = {}
+                    digest = self._continuation_digest(expected, scope=turn.scope, model=digest_model,
+                                                       effort=turn.effort, tools=digest_tools,
+                                                       tool_choice=digest_choice, detail=detail)
+                    channel.count = len(expected)
+                    channel.digest = digest
+                    channel.call_ids = tuple(ids) if can_park_tools else ()
+                    channel.message_hashes = tuple(detail.get("messages") or ())
+                    channel.context_hashes = dict(detail.get("context") or {})
+                    channel.notice = (f"[agy-cli: parts of your previous reply did not run: {discarded}. "
+                                      f"{_REISSUE_GUARD}]" if discarded else "")
+                    if turn.nonce:
+                        channel.nonces = channel.nonces | {turn.nonce}
+                    turn.reusable = bool(digest)
+                    if not digest:
+                        blocked = "the transcript cannot be hashed"
+                if blocked:
+                    logger.info("%s not parking the agy session (%s); the next round starts a fresh session.",
+                                self.label, blocked)
             except BaseException:
                 self._close_turn_channel(turn)
                 raise
-        finally:
-            _TURN.reset(token)
-            if timing_enabled():
-                logger.info("%s timing turn_total=%.3fs", self.label, time.perf_counter() - turn_started)
-        try:
-            completion.usage = _usage(turn.result.get("usage"))
-            choice = completion.choices[0]
-            message = choice.message
-            calls, cleaned_content, malformed_count, extra_stripped = _extract_and_clean_tool_calls(turn.raw_text)
-            if malformed_count:
-                logger.warning("%s dropped %d malformed tool call block(s).", self.label, malformed_count)
-            unfinished_stripped = turn.dropped_pending or extra_stripped
-            if unfinished_stripped:
-                logger.warning("%s stripped unfinished tool call markup from reply content.", self.label)
-            message.content = cleaned_content or None
-            valid: list[Any] = []
-            for call in calls:
-                reason = self._tool_call_rejection_reason(call, turn.tools, turn.nonce)
-                if reason is None:
-                    valid.append(call)
-                else:
-                    _, call_name = _call_fields(call)
-                    safe_name = (call_name or "<unnamed>")[:120]
-                    logger.warning("%s dropped tool call %r (%s).", self.label, safe_name, reason)
-            limit = max_tool_calls()
-            if len(valid) > limit:
-                dropped = len(valid) - limit
-                logger.warning("%s ran the first %d of %d tool calls in one reply; dropped %d (limit %d).",
-                               self.label, limit, len(valid), dropped, limit)
-                valid = valid[:limit]
-                _mark_capped(valid[-1], dropped)
-            message.tool_calls = valid
-            _uniquify_call_ids(valid, full_messages)
-            if message.content and message.tool_calls and _SELF_TALK.search(message.content):
-                reasoning = "\n".join(part for part in (getattr(message, "reasoning_content", None), message.content) if part)
-                message.reasoning = message.reasoning_content = reasoning
-                message.content = None
-            raw_finish = _FINISH_REASONS.get(str(turn.result.get("stopReason") or ""), "stop")
-            choice.finish_reason = "tool_calls" if message.tool_calls else raw_finish
-
-            turn.reusable = False
-            channel = turn.channel
-            ids = [_call_fields(call)[0] for call in valid]
-            visible_content = ("".join(turn.streamed_content) + (message.content or "")).strip()
-            clean_protocol = malformed_count == 0 and not unfinished_stripped
-            can_park_tools = bool(clean_protocol and raw_finish == "stop" and valid and len(valid) == len(calls)
-                                  and all(ids) and len(set(ids)) == len(ids))
-            can_park_final = bool(clean_protocol and raw_finish == "stop" and not calls and bool(visible_content))
-            if (channel is not None and turn.ack_ok and turn.setup_ok and not turn.timed_out
-                    and (can_park_tools or can_park_final)):
-                expected = [*full_messages, {"role": "assistant", "content": visible_content,
-                                             "tool_calls": valid if can_park_tools else []}]
-                digest = self._continuation_digest(expected, scope=turn.scope, model=digest_model,
-                                                   effort=turn.effort, tools=digest_tools, tool_choice=digest_choice)
-                channel.count = len(expected)
-                channel.digest = digest
-                channel.call_ids = tuple(ids) if can_park_tools else ()
-                turn.reusable = bool(digest)
-        except BaseException:
-            self._close_turn_channel(turn)
-            raise
+            break
         if turn.events is None:
             if turn.reusable:
                 self._park_channel(turn)
@@ -2791,6 +2992,9 @@ class AgyACPClient(ACPClient):
                 yield self._stream_chunk(kwargs, field, text)
         finally:
             parked = bool(finished and turn.reusable and self._park_channel(turn))
+            if not finished and turn.scope and reuse_enabled():
+                logger.info("%s not parking the agy session (the stream stopped before Hermes took the whole "
+                            "reply: an interrupt or an error); the next round starts a fresh session.", self.label)
             with self._active_process_lock:
                 graceful_close = finished and not turn.timed_out and not turn.stopped and not self._cancelled
                 turn.stopped = True

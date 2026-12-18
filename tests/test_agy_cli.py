@@ -418,7 +418,8 @@ class AgainstFakeAgent(unittest.TestCase):
                                                  "HERMES_AGY_ACP_REUSE", "FAKE_AGY_NO_HIGH_AFTER_MODEL",
                                                  "FAKE_AGY_NO_LEVELS_AFTER_MODEL", "HERMES_AGY_ACP_IDLE_SECONDS",
                                                  "FAKE_AGY_CLOSE_LOG", "FAKE_AGY_FAIL_ON_FLAG", "FAKE_AGY_SESSION_ID",
-                                                 "HERMES_AGY_ACP_ISOLATE", "HERMES_AGY_ACP_KEEP_HISTORY")}
+                                                 "HERMES_AGY_ACP_ISOLATE", "HERMES_AGY_ACP_KEEP_HISTORY",
+                                                 "FAKE_AGY_RETRY_FAILS")}
         os.environ["OPENAI_API_KEY"] = "sk-test-not-real"
         os.environ["FAKE_AGY_CHILD_PIDFILE"] = self.pidfile
         os.environ.pop("FAKE_AGY_HANG", None)
@@ -431,6 +432,7 @@ class AgainstFakeAgent(unittest.TestCase):
         os.environ.pop("FAKE_AGY_SESSION_ID", None)
         os.environ.pop("HERMES_AGY_ACP_ISOLATE", None)
         os.environ.pop("HERMES_AGY_ACP_KEEP_HISTORY", None)
+        os.environ.pop("FAKE_AGY_RETRY_FAILS", None)
         self.client = m.AgyACPClient(command=sys.executable, args=[FAKE], acp_cwd=self.tmp)
 
     def tearDown(self):
@@ -1322,8 +1324,10 @@ class AgainstFakeAgent(unittest.TestCase):
         self.assertEqual([c.id for c in calls[:-1]], [f"many_{n}" for n in range(1, 20)])
         self.assertEqual(calls[-1].id, "many_20__agycap5")
         self.assertEqual(completion.choices[0].finish_reason, "tool_calls")
-        self.assertIsNone(self.client._idle, "a capped reply must not park: Hermes' transcript differs")
         self.assertTrue(any("first 20 of 25 tool calls" in line for line in logs.output))
+        # The capped reply still parks: the next round's tool results carry the cap note, so the
+        # session continues instead of resending the whole transcript.
+        self.assertIsNotNone(self.client._idle, "a capped reply parks; the cap note travels with the results")
 
         projected = m._project_tool_results([
             {"role": "assistant", "content": "", "tool_calls": [
@@ -1345,22 +1349,33 @@ class AgainstFakeAgent(unittest.TestCase):
         with mock.patch.dict(os.environ, {"HERMES_AGY_ACP_MAX_TOOL_CALLS": "9999"}):
             self.assertEqual(m.max_tool_calls(), 500)
 
-    def test_dropped_malformed_and_empty_replies_warn_and_never_park(self):
-        with self.assertLogs(m.logger, level="WARNING") as logs:
+    def test_dropped_malformed_and_empty_replies_warn_and_park_only_what_remains_usable(self):
+        with self.assertLogs(m.logger, level="INFO") as logs:
             completion = self.client.chat.completions.create(
                 model="gemini-4-neon", messages=[{"role": "user", "content": "PARTIAL_VALID_PLUS_MALFORMED"}],
                 tools=self._tools(), timeout=60, agy_session_scope="bad-proto")
         self.assertEqual([c.id for c in completion.choices[0].message.tool_calls], ["good_1"])
         self.assertFalse(completion.choices[0].message.content)
-        self.assertIsNone(self.client._idle, "malformed block must prevent parking")
+        self.assertIsNone(self.client._idle, "a malformed block without the nonce may be quoted: no park")
         self.assertTrue(any("malformed tool call" in line for line in logs.output))
+        self.assertTrue(any("carries no nonce of this session" in line for line in logs.output))
 
-        with self.assertLogs(m.logger, level="WARNING") as nonce_logs:
-            self.client.chat.completions.create(
+        completion = self.client.chat.completions.create(
+            model="gemini-4-neon", messages=[{"role": "user", "content": "AUTHORED PARTIAL_VALID_PLUS_MALFORMED"}],
+            tools=self._tools(), timeout=60, agy_session_scope="bad-proto-authored")
+        self.assertEqual([c.id for c in completion.choices[0].message.tool_calls], ["good_1"])
+        self.assertIsNotNone(self.client._idle, "a valid call beside the model's own malformed block parks")
+        self.assertIn("1 malformed tool call block", self.client._idle.notice)
+
+        # A call without this session's nonce may be quoted markup: never retried, never mentioned.
+        with self.assertLogs(m.logger, level="INFO") as nonce_logs:
+            unknown = self.client.chat.completions.create(
                 model="gemini-4-neon", messages=[{"role": "user", "content": "NO_NONCE"}],
                 tools=self._tools(), timeout=60, agy_session_scope="bad-nonce")
+        self.assertFalse(unknown.choices[0].message.tool_calls)
         self.assertIsNone(self.client._idle)
         self.assertTrue(any("missing_or_mismatched_nonce" in line for line in nonce_logs.output))
+        self.assertFalse(any("retrying once" in line for line in nonce_logs.output))
 
         empty = self.client.chat.completions.create(
             model="gemini-4-neon", messages=[{"role": "user", "content": "EMPTY_REPLY"}],
@@ -1375,16 +1390,16 @@ class AgainstFakeAgent(unittest.TestCase):
                 tools=self._tools(), stream=True, timeout=60, agy_session_scope="trunc-stream"))
         streamed = "".join((c.choices[0].delta.content or "") for c in chunks if c.choices)
         self.assertEqual(streamed, "OK ")
-        self.assertIsNone(self.client._idle, "dropped streaming prefix must prevent parking")
+        self.assertIsNone(self.client._idle, "a stripped opener carries no nonce, so it may be quoted: no park")
         self.assertTrue(any("unfinished tool call markup" in line for line in stream_logs.output))
 
         with self.assertLogs(m.logger, level="WARNING") as stream_mal_logs:
             chunks = list(self.client.chat.completions.create(
-                model="gemini-4-neon", messages=[{"role": "user", "content": "PARTIAL_VALID_PLUS_MALFORMED"}],
+                model="gemini-4-neon", messages=[{"role": "user", "content": "AUTHORED PARTIAL_VALID_PLUS_MALFORMED"}],
                 tools=self._tools(), stream=True, timeout=60, agy_session_scope="mal-stream"))
         stream_calls = [tc for c in chunks if c.choices for tc in (c.choices[0].delta.tool_calls or [])]
         self.assertEqual([tc.id for tc in stream_calls], ["good_1"])
-        self.assertIsNone(self.client._idle, "streamed malformed block must prevent parking")
+        self.assertIsNotNone(self.client._idle, "streamed valid call beside a malformed block parks")
         self.assertTrue(any("malformed tool call" in line for line in stream_mal_logs.output))
 
         import agent.acp_client as base_acp
@@ -1404,6 +1419,244 @@ class AgainstFakeAgent(unittest.TestCase):
         # Direct _run_prompt callers (owned_parse=False) still receive the raw text.
         direct_text, _ = self.client._run_prompt("hello", timeout_seconds=60, model="gemini-4-neon")
         self.assertTrue(direct_text)
+
+    def _prompt_log(self) -> Path:
+        log = Path(self.tmp) / "prompts.jsonl"
+        os.environ["FAKE_AGY_PROMPT_LOG"] = str(log)
+        return log
+
+    @staticmethod
+    def _prompts(log: Path) -> list[str]:
+        if not log.exists():
+            return []
+        return [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+
+    def test_partly_discarded_reply_continues_and_tells_the_model_once(self):
+        log = self._prompt_log()
+        kwargs = {"model": "gemini-4-neon", "tools": self._tools(), "timeout": 60, "agy_session_scope": "partial"}
+        user = {"role": "user", "content": "AUTHORED PARTIAL_VALID_PLUS_MALFORMED partial-user"}
+        first = self.client.chat.completions.create(messages=[user], **kwargs)
+        helper = int(Path(self.pidfile).read_text())
+        assistant1 = self._assistant_row(first)
+        tool = {"role": "tool", "tool_call_id": "good_1", "content": "partial-result"}
+        second = self.client.chat.completions.create(messages=[user, assistant1, tool], **kwargs)
+        assistant2 = {"role": "assistant", "content": second.choices[0].message.content}
+        follow = {"role": "user", "content": "next user turn"}
+        self.client.chat.completions.create(messages=[user, assistant1, tool, assistant2, follow], **kwargs)
+        self.assertEqual(int(Path(self.pidfile).read_text()), helper, "the partly discarded reply resent everything")
+        prompts = self._prompts(log)
+        self.assertEqual(len(prompts), 3)
+        self.assertIn("parts of your previous reply did not run: 1 malformed tool call block", prompts[1])
+        self.assertIn("partial-result", prompts[1])
+        self.assertNotIn("partial-user", prompts[1])
+        self.assertNotIn("Available tools (OpenAI function schema)", prompts[1])
+        self.assertNotIn("did not run", prompts[2], "the notice is said once")
+
+    def test_capped_reply_continues_the_session_with_the_cap_note(self):
+        log = self._prompt_log()
+        kwargs = {"model": "gemini-4-neon", "tools": self._tools(), "timeout": 60, "agy_session_scope": "capped"}
+        user = {"role": "user", "content": "MANY_TOOL_CALLS capped-user"}
+        first = self.client.chat.completions.create(messages=[user], **kwargs)
+        helper = int(Path(self.pidfile).read_text())
+        assistant = self._assistant_row(first)
+        results = [{"role": "tool", "tool_call_id": call["id"], "content": f"r{n}"}
+                   for n, call in enumerate(assistant["tool_calls"])]
+        self.client.chat.completions.create(messages=[user, assistant, *results], **kwargs)
+        self.assertEqual(int(Path(self.pidfile).read_text()), helper)
+        prompts = self._prompts(log)
+        self.assertEqual(len(prompts), 2)
+        self.assertNotIn("capped-user", prompts[1])
+        self.assertIn("asked for 5 more tool call(s)", prompts[1])
+        self.assertNotIn("did not run", prompts[1], "the cap note already travels with the results")
+
+    def test_reply_whose_calls_were_all_discarded_retries_once_in_the_same_session(self):
+        log = self._prompt_log()
+        kwargs = {"model": "gemini-4-neon", "tools": self._tools(), "timeout": 60, "agy_session_scope": "retry"}
+        user = {"role": "user", "content": "AUTHORED MALFORMED_TOOL retry-user"}
+        with self.assertLogs(m.logger, level="INFO") as logs:
+            first = self.client.chat.completions.create(messages=[user], **kwargs)
+        calls = first.choices[0].message.tool_calls
+        self.assertEqual([c.id for c in calls], ["retry_1"])
+        self.assertNotIn("_agy_nonce", calls[0].function.arguments)
+        self.assertEqual(first.choices[0].finish_reason, "tool_calls")
+        self.assertTrue(any("retrying once in the same agy session" in line for line in logs.output))
+        # Hermes is told the retry's prompt (the fake's context is 100 tokens per prompt) and both outputs.
+        self.assertEqual((first.usage.prompt_tokens, first.usage.completion_tokens), (200, 14))
+        helper = int(Path(self.pidfile).read_text())
+        prompts = self._prompts(log)
+        self.assertEqual(len(prompts), 2)
+        self.assertIn("produced no tool call Hermes could run: 1 malformed tool call block", prompts[1])
+        self.assertIn(m._REISSUE_GUARD, prompts[1])
+        self.assertNotIn("retry-user", prompts[1])
+        self.assertNotIn("Conversation transcript", prompts[1])
+
+        tool = {"role": "tool", "tool_call_id": "retry_1", "content": "retry-result"}
+        self.client.chat.completions.create(messages=[user, self._assistant_row(first), tool], **kwargs)
+        self.assertEqual(int(Path(self.pidfile).read_text()), helper)
+        prompts = self._prompts(log)
+        self.assertEqual(len(prompts), 3)
+        self.assertIn("Continue the same Hermes request using only these new tool results", prompts[2])
+        self.assertIn("retry-result", prompts[2])
+
+        streamed = list(self.client.chat.completions.create(
+            messages=[{"role": "user", "content": "AUTHORED MALFORMED_TOOL stream-retry"}], stream=True,
+            **{**kwargs, "agy_session_scope": "stream-retry"}))
+        stream_calls = [tc for c in streamed if c.choices for tc in (c.choices[0].delta.tool_calls or [])]
+        self.assertEqual([tc.id for tc in stream_calls], ["retry_1"])
+        self.assertIn("1 malformed tool call block", self._prompts(log)[-1])
+        self.assertIsNotNone(self.client._idle)
+
+    def test_earlier_rounds_nonce_is_retried_and_unknown_nonces_stay_silent(self):
+        log = self._prompt_log()
+        kwargs = {"model": "gemini-4-neon", "tools": self._tools(), "timeout": 60, "agy_session_scope": "stale"}
+        user = {"role": "user", "content": "CALL_TOOL stale-user"}
+        first = self.client.chat.completions.create(messages=[user], **kwargs)
+        assistant = self._assistant_row(first)
+        tool = {"role": "tool", "tool_call_id": assistant["tool_calls"][0]["id"], "content": "STALE_NONCE result"}
+        with self.assertLogs(m.logger, level="INFO") as logs:
+            second = self.client.chat.completions.create(messages=[user, assistant, tool], **kwargs)
+        self.assertEqual([c.id for c in second.choices[0].message.tool_calls], ["retry_1"])
+        self.assertTrue(any("(stale_nonce)" in line for line in logs.output))
+        prompts = self._prompts(log)
+        self.assertEqual(len(prompts), 3)
+        self.assertIn("1 tool call with an earlier turn's nonce", prompts[2])
+
+        # A valid call beside one without any nonce of this session runs, but the session does not
+        # park (agy would hold a call Hermes never saw) and the unknown call is never mentioned.
+        quoted = {"role": "user", "content": "VALID_PLUS_NO_NONCE quoted-user"}
+        with self.assertLogs(m.logger, level="INFO") as quoted_logs:
+            third = self.client.chat.completions.create(messages=[quoted], **{**kwargs, "agy_session_scope": "quoted"})
+        self.assertEqual([c.id for c in third.choices[0].message.tool_calls], ["good_2"])
+        self.assertIsNone(self.client._idle)
+        self.assertTrue(any("carries no nonce of this session" in line for line in quoted_logs.output))
+        result = {"role": "tool", "tool_call_id": "good_2", "content": "quoted-result"}
+        self.client.chat.completions.create(messages=[quoted, self._assistant_row(third), result],
+                                            **{**kwargs, "agy_session_scope": "quoted"})
+        prompts = self._prompts(log)
+        self.assertIn("quoted-result", prompts[-1])
+        self.assertNotIn("did not run", prompts[-1])
+
+    def test_quoted_markup_without_a_session_nonce_is_never_reported_or_retried(self):
+        log = self._prompt_log()
+        cases = [("QUOTED_UNOFFERED", self._tools()), ("MALFORMED_TOOL", self._tools()),
+                 ("MALFORMED_ARGS", self._tools()), ("UNKNOWN_TOOL", None)]  # no tools offered: no nonce
+        for index, (trigger, tools) in enumerate(cases):
+            with self.subTest(trigger=trigger):
+                before = len(self._prompts(log))
+                extra = {"tools": tools} if tools else {}
+                with self.assertLogs(m.logger, level="INFO") as logs:
+                    completion = self.client.chat.completions.create(
+                        model="gemini-4-neon", messages=[{"role": "user", "content": f"{trigger} quoted-{index}"}],
+                        timeout=60, agy_session_scope=f"quoted-{index}", **extra)
+                out = "\n".join(logs.output)
+                self.assertFalse(completion.choices[0].message.tool_calls)
+                self.assertEqual(len(self._prompts(log)), before + 1, "no retry for markup without a session nonce")
+                self.assertNotIn("retrying once", out)
+                self.assertIn("carries no nonce of this session", out)
+                self.assertIsNone(self.client._idle)
+                self.assertNotIn("did not run", "\n".join(self._prompts(log)))
+
+    def test_failed_in_session_retry_falls_back_without_parking(self):
+        os.environ["FAKE_AGY_RETRY_FAILS"] = "1"
+        log = self._prompt_log()
+        with self.assertLogs(m.logger, level="INFO") as logs:
+            completion = self.client.chat.completions.create(
+                model="gemini-4-neon", messages=[{"role": "user", "content": "AUTHORED MALFORMED_TOOL retry-fails"}],
+                tools=self._tools(), timeout=60, agy_session_scope="retry-fails")
+        self.assertFalse(completion.choices[0].message.tool_calls)
+        self.assertFalse(completion.choices[0].message.content)
+        self.assertIsNone(self.client._idle)
+        self.assertEqual(len(self._prompts(log)), 2, "exactly one retry")
+        self.assertTrue(any("not parking the agy session (" in line for line in logs.output))
+
+        # A retry that times out returns the first, empty reply, as before the retry existed,
+        # within the caller's one timeout (the retry gets only what is left of it).
+        os.environ["FAKE_AGY_RETRY_FAILS"] = "hang"
+        started = time.monotonic()
+        with self.assertLogs(m.logger, level="WARNING") as hang_logs:
+            hung = self.client.chat.completions.create(
+                model="gemini-4-neon", messages=[{"role": "user", "content": "AUTHORED MALFORMED_TOOL retry-hangs"}],
+                tools=self._tools(), timeout=3, agy_session_scope="retry-hangs")
+        self.assertLess(time.monotonic() - started, 5.5)
+        self.assertFalse(hung.choices[0].message.tool_calls)
+        self.assertFalse(hung.choices[0].message.content)
+        self.assertEqual(hung.choices[0].finish_reason, "stop")
+        self.assertIsNone(self.client._idle)
+        self.assertTrue(any("in-session retry failed" in line for line in hang_logs.output))
+
+        # A cancel during the retry still surfaces as an error, not as the empty first reply.
+        errors: list[BaseException] = []
+        results: list[object] = []
+
+        def ask():
+            try:
+                results.append(self.client.chat.completions.create(
+                    model="gemini-4-neon", messages=[{"role": "user", "content": "AUTHORED MALFORMED_TOOL retry-cancel"}],
+                    tools=self._tools(), timeout=60, agy_session_scope="retry-cancel"))
+            except BaseException as exc:  # noqa: BLE001 - the test inspects it
+                errors.append(exc)
+
+        before = len(self._prompts(log))
+        worker = threading.Thread(target=ask)
+        worker.start()
+        end = time.monotonic() + 30
+        while len(self._prompts(log)) < before + 2 and time.monotonic() < end:
+            time.sleep(0.05)
+        self.assertEqual(len(self._prompts(log)), before + 2, "the retry prompt never reached agy")
+        time.sleep(0.3)
+        self.client.cancel()
+        worker.join(30)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(results, [])
+        self.assertIsInstance(errors[0], (RuntimeError, TimeoutError))
+
+    def test_reuse_misses_and_closed_sessions_log_why(self):
+        kwargs = {"model": "gemini-4-neon", "tools": self._tools(), "timeout": 60, "agy_session_scope": "why"}
+
+        def logged(messages, client=None, **changes):
+            with self.assertLogs(m.logger, level="INFO") as captured:
+                completion = (client or self.client).chat.completions.create(messages=messages, **{**kwargs, **changes})
+            return completion, "\n".join(captured.output)
+
+        def parked_round():
+            user = {"role": "user", "content": "CALL_TOOL why-user"}
+            first, out = logged([user])
+            self.assertNotIn("no parked session", out, "a conversation's first request is no miss")
+            assistant = self._assistant_row(first)
+            return [user, assistant, {"role": "tool", "tool_call_id": assistant["tool_calls"][0]["id"], "content": "r"}]
+
+        messages = parked_round()
+        _, out = logged([{"role": "user", "content": "CALL_TOOL why-user edited"}, *messages[1:]])
+        self.assertIn("reuse miss (transcript changed at message 1 (user)); sending the full transcript (3 messages)",
+                      out)
+        messages = parked_round()
+        _, out = logged(messages, tools=self._tools("changed schema"))
+        self.assertIn("reuse miss (tools changed)", out)
+        messages = parked_round()
+        _, out = logged(messages, model="gemini-4-carbon", reasoning_effort="low")
+        self.assertIn("reuse miss (model and effort changed)", out)
+        messages = parked_round()
+        m.kill_process_tree(self.client._idle.proc)
+        _, out = logged(messages)
+        self.assertIn("reuse miss (the parked agy child exited)", out)
+
+        messages = parked_round()
+        _, out = logged(messages, agy_session_scope="why-other")
+        self.assertIn("reuse miss (the parked session belongs to another conversation)", out)
+
+        fresh = m.AgyACPClient(command=sys.executable, args=[FAKE], acp_cwd=self.tmp)
+        try:
+            _, out = logged(messages, client=fresh)
+            self.assertIn("reuse miss (no parked session)", out)
+        finally:
+            fresh.close()
+
+        _, out = logged([{"role": "user", "content": "EMPTY_REPLY"}])
+        self.assertIn("not parking the agy session (the reply had no usable tool call or text)", out)
+        parked_round()
+        with self.assertLogs(m.logger, level="INFO") as captured:
+            self.client.close()
+        self.assertIn("closing the parked agy session (client closed)", "\n".join(captured.output))
 
     def test_spawn_closes_pipes_on_missing_pipe_or_early_cancel(self):
         class _Pipe:

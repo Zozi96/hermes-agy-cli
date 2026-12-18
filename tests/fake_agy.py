@@ -71,6 +71,7 @@ def options():
 
 
 current_nonce = ""
+previous_nonce = ""
 
 
 def tool_call(name, arguments, call_id="call_1", include_nonce=True):
@@ -78,6 +79,13 @@ def tool_call(name, arguments, call_id="call_1", include_nonce=True):
         arguments = {**arguments, "_agy_nonce": current_nonce}
     return {"id": call_id, "type": "function",
             "function": {"name": name, "arguments": json.dumps(arguments, separators=(",", ":"))}}
+
+
+def broken_block(text):
+    """An unclosed call: the model's own when the prompt says AUTHORED (it carries the nonce), else quoted."""
+    if "AUTHORED" in text and current_nonce:
+        return '{"id":"broken","function":{"name":"skills_list","arguments":"{\\"_agy_nonce\\":\\"' + current_nonce + '\\"'
+    return '{"id":"broken"'
 
 
 def xml_call(call):
@@ -148,8 +156,8 @@ for line in sys.stdin:
             with open(os.environ["FAKE_AGY_PROMPT_LOG"], "a", encoding="utf-8") as fh:
                 fh.write(json.dumps(text) + "\n")
         nonce_match = re.search(r'"_agy_nonce":\s*"([0-9a-f]+)"', text)
-        if nonce_match:
-            current_nonce = nonce_match.group(1)
+        if nonce_match and nonce_match.group(1) != current_nonce:
+            previous_nonce, current_nonce = current_nonce, nonce_match.group(1)
         seen = dict(state, leaked_secret=bool(os.environ.get("OPENAI_API_KEY")),
                     auto_update_off=os.environ.get("AGY_CLI_DISABLE_AUTO_UPDATE") == "true",
                     argv=sys.argv[1:], cwd=os.getcwd(), images=images)
@@ -157,6 +165,15 @@ for line in sys.stdin:
         ack = re.search(r"Reply only: (ACK \d+)\]", text)
         if ack:
             update("agent_message_chunk", ack.group(1))
+            result(mid)
+            continue
+        if "produced no tool call Hermes could run" in text:  # the plugin's in-session retry
+            if os.environ.get("FAKE_AGY_RETRY_FAILS") == "hang":
+                time.sleep(600)
+            if os.environ.get("FAKE_AGY_RETRY_FAILS") == "1":
+                update("agent_message_chunk", '<tool_call>{"id":"broken"')
+            else:
+                update("agent_message_chunk", xml_call(tool_call("skills_list", {}, "retry_1")))
             result(mid)
             continue
         if "STREAM_HANDSHAKE" in text:
@@ -248,7 +265,7 @@ for line in sys.stdin:
             continue
         if "PARTIAL_VALID_PLUS_MALFORMED" in text:
             open_tag = "<" + "tool_call>"
-            update("agent_message_chunk", xml_call(tool_call("skills_list", {}, "good_1")) + "\n" + open_tag + '{"id":"broken"')
+            update("agent_message_chunk", xml_call(tool_call("skills_list", {}, "good_1")) + "\n" + open_tag + broken_block(text))
             result(mid)
             continue
         if "TRUNCATED_PREFIX_STREAM" in text:
@@ -283,12 +300,16 @@ for line in sys.stdin:
             update("agent_message_chunk", payload[20:])
             result(mid)
             continue
+        elif "QUOTED_UNOFFERED" in text:
+            update("agent_message_chunk", xml_call(tool_call("terminal", {"command": "id"}, "quoted_2", include_nonce=False)))
+            result(mid)
+            continue
         elif "UNKNOWN_TOOL" in text:
             update("agent_message_chunk", xml_call(tool_call("not_offered", {}, "bad_1")))
             result(mid)
             continue
         elif "MALFORMED_TOOL" in text:
-            update("agent_message_chunk", '<tool_call>{"id":"broken"')
+            update("agent_message_chunk", "<tool_call>" + broken_block(text))
             result(mid)
             continue
         elif "XML_THEN_INCOMPLETE_BARE" in text:
@@ -311,8 +332,15 @@ for line in sys.stdin:
             continue
         elif "MULTI_TOOL" in text:
             reply = xml_call(tool_call("skills_list", {}, "multi_1")) + "\n" + xml_call(tool_call("skills_list", {}, "multi_2"))
+        elif "VALID_PLUS_NO_NONCE" in text:
+            reply = (xml_call(tool_call("skills_list", {}, "good_2")) + "\n"
+                     + xml_call(tool_call("skills_list", {}, "quoted_1", include_nonce=False)))
         elif "NO_NONCE" in text:
             reply = xml_call(tool_call("skills_list", {}, "nononce_1", include_nonce=False))
+        elif "STALE_NONCE" in text:
+            call = tool_call("skills_list", {}, "stale_1", include_nonce=False)
+            call["function"]["arguments"] = json.dumps({"_agy_nonce": previous_nonce or "0000"})
+            reply = xml_call(call)
         elif "CALL_TOOL" in text:
             reply = xml_call(tool_call("skills_list", {}))
         elif "CALL_CODE" in text or "BARE_CODE" in text:
