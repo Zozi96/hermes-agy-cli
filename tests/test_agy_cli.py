@@ -31,12 +31,6 @@ if src := os.environ.get("HERMES_AGENT_SRC"):
     sys.path.insert(0, src)
 sys.path.insert(0, str(ROOT))
 
-try:
-    import agy_acp_client as m
-except ImportError as exc:  # pragma: no cover - environment guard
-    raise unittest.SkipTest(f"Hermes source not importable ({exc}); set HERMES_AGENT_SRC") from exc
-
-
 _PROFILE_MODULE = None
 
 
@@ -48,12 +42,18 @@ def profile_module():
             "agy_cli_plugin_under_test", ROOT / "__init__.py", submodule_search_locations=[str(ROOT)])
         module = importlib.util.module_from_spec(spec)
         sys.modules[spec.name] = module
-        # Keep relative `from .agy_acp_client` pointed at the same module object `m`.
-        sys.modules[f"{spec.name}.agy_acp_client"] = m
-        setattr(module, "agy_acp_client", m)
         spec.loader.exec_module(module)
+        # The client is loaded as a package submodule (not top-level): its own
+        # relative imports of _agy_toolcalls/_agy_envelope only resolve that way.
+        importlib.import_module(f"{spec.name}.agy_acp_client")
         _PROFILE_MODULE = module
     return _PROFILE_MODULE
+
+
+try:
+    m = profile_module().agy_acp_client
+except ImportError as exc:  # pragma: no cover - environment guard
+    raise unittest.SkipTest(f"Hermes source not importable ({exc}); set HERMES_AGENT_SRC") from exc
 
 
 def _alive(pid: int) -> bool:
