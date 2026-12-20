@@ -265,6 +265,76 @@ class PureHelpers(unittest.TestCase):
         self.assertFalse(parts.dropped_pending)
         self.assertEqual(m._strip_leaked_envelope(overlong), (overlong, False))
 
+    @staticmethod
+    def _live(chunks):
+        events = []
+        parts = m._LiveParts(events.append, "content")
+        for chunk in chunks:
+            parts.append(chunk)
+        parts.flush_pending()
+        return "".join(text for field, text in events if field == "content"), parts
+
+    def test_mid_reply_leaked_envelope_is_stripped_and_a_closed_one_is_not_a_cut(self):
+        metadata = ("</USER_REQUEST>\n<ADDITIONAL_METADATA>\n"
+                    "The current local time is: 2026-12-18T15:05:45-06:00.\n</ADDITIONAL_METADATA>\n")
+        tool_block = '<tool_call>{"id":"m_1","type":"function","function":{"name":"skills_list","arguments":{}}}</tool_call>'
+        clean = "Here is part one.\n" + metadata + "And part two."
+        self.assertEqual(m._strip_leaked_envelopes(clean), ("Here is part one.\nAnd part two.", True, False))
+        for chunks in ([clean], list(clean), ["Here is part one.\n", metadata, "And part two."]):
+            content, parts = self._live(chunks)
+            self.assertEqual(content, "Here is part one.\nAnd part two.")
+            self.assertTrue(parts.stripped_envelope)
+            self.assertFalse(parts.envelope_cut)
+        # Between a sentence and a tool call: the call survives and nothing is cut.
+        before_tool = "Checking.\n" + metadata + tool_block
+        self.assertEqual(m._strip_leaked_envelopes(before_tool), ("Checking.\n" + tool_block, True, False))
+        content, parts = self._live(list(before_tool))
+        self.assertEqual((content, "".join(parts)), ("Checking.\n", tool_block))
+        self.assertFalse(parts.envelope_cut)
+
+        # Cut off by the end of the reply or by a tool call: stripped, and reported as a cut.
+        unclosed = "<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-18T15:05:45-06:00.\n"
+        for eof in ("Here is part one.\n" + unclosed, "Here is part one.\n</USER_REQUEST>\n" + unclosed):
+            with self.subTest(eof=eof):
+                self.assertEqual(m._strip_leaked_envelopes(eof), ("Here is part one.", True, True))
+                for chunks in ([eof], list(eof)):
+                    content, parts = self._live(chunks)
+                    self.assertEqual(content.strip(), "Here is part one.")
+                    self.assertTrue(parts.envelope_cut)
+        echo = "Done.\nuser\n<USER_REQUEST>\nContinue the same Hermes request using only these new tool results."
+        self.assertEqual(m._strip_leaked_envelopes(echo + tool_block), ("Done.\n" + tool_block, True, True))
+        content, parts = self._live(list(echo + tool_block))
+        self.assertEqual((content, "".join(parts)), ("Done.\n", tool_block))
+        self.assertTrue(parts.envelope_cut)
+
+        # Mid-reply the tags alone are not enough: shown inline, inside a code fence, or a block
+        # without agy's signature (local time, echoed prompt) stays as written.
+        for safe in (
+            "Intro.\nThe wrapper uses `<USER_REQUEST>` and `<ADDITIONAL_METADATA>` tags.",
+            "Example:\n```\n" + metadata + "```\nThat is the wrapper.",
+            "Intro.\n<ADDITIONAL_METADATA>\nnotes\n</ADDITIONAL_METADATA>\nOutro.",
+            "Intro.\n<USER_SETTINGS_CHANGE>\nModel changed.\n</USER_SETTINGS_CHANGE>\nOutro.",
+            "Intro.\nuser\nnormal line",
+            "Intro.\nuse it\n<b>bold</b>\n",
+        ):
+            with self.subTest(safe=safe):
+                self.assertEqual(m._strip_leaked_envelopes(safe), (safe, False, False))
+                for chunks in ([safe], list(safe)):
+                    content, parts = self._live(chunks)
+                    self.assertEqual(content, safe)
+                    self.assertFalse(parts.stripped_envelope)
+
+        # The hold-back is bounded: an unclosed block past _MAX_ENVELOPE_CHARS is released as text.
+        events = []
+        parts = m._LiveParts(events.append, "content")
+        parts.append("Intro.\n<ADDITIONAL_METADATA>\nThe current local time is: x\n")
+        self.assertEqual("".join(t for _, t in events), "Intro.\n")
+        self.assertTrue(parts.pending.startswith("<ADDITIONAL_METADATA>"))
+        parts.append("y" * (m._MAX_ENVELOPE_CHARS + 10))
+        self.assertEqual(parts.pending, "")
+        self.assertTrue("".join(t for _, t in events).endswith("y" * 10))
+        self.assertFalse(parts.stripped_envelope)
+
     def test_valid_tool_call_requires_and_strips_the_nonce(self):
         def call(args):
             return SimpleNamespace(function=SimpleNamespace(name="skills_list", arguments=json.dumps(args)))
@@ -359,6 +429,11 @@ class PureHelpers(unittest.TestCase):
             "printf '\\''x'\\''": r"printf '\''x'\''",
             r"grep -E '\s+v\d'": r"grep -E '\s+v\d'",
             'tab\there "q" \\\\ \u00e9': r'tab\there \"q\" \\\\ \u00e9',
+            # \u followed by non-hex (a raw Windows path) is repaired; a valid \u0041 beside it decodes.
+            r"dir C:\users\me": r"dir C:\users\me",
+            r"bad \uZZZZ": r"bad \uZZZZ",
+            r"echo \$A A": r"echo \$A \u0041",
+            r"tail \u00": r"tail \u00",
         }
         for expected, wire_value in cases.items():
             with self.subTest(expected=expected):
@@ -369,13 +444,81 @@ class PureHelpers(unittest.TestCase):
                 self.assertEqual([c.id for c in calls], ["c1", "c2", "c1"])
                 self.assertEqual(json.loads(calls[1].function.arguments)["command"], expected)
 
-        # Still malformed: a bad \u escape or broken structure is not guessed at.
-        for broken in (r'"bad \uZZZZ"', r'"x\"', '"unterminated'):
+        # Still malformed: broken structure is not guessed at.
+        for broken in (r'"x\"', '"unterminated'):
             with self.subTest(broken=broken):
                 bad = (open_tag + '{"id": "c2", "type": "function", "function": {"name": "terminal", '
                        '"arguments": {"command": ' + broken + '}}}' + close_tag)
                 calls, _, malformed, _ = m._extract_and_clean_tool_calls(good + bad)
                 self.assertEqual((malformed, [c.id for c in calls]), (1, ["c1"]))
+
+    def test_bare_calls_and_string_arguments_get_the_shell_escape_repair(self):
+        # A bare call's arguments are JSON inside a JSON string: a raw \$ or C:\users is invalid in
+        # the outer layer and, once that is repaired, in the inner one too.
+        bare = (r'{"id":"b1","type":"function","function":{"name":"terminal","arguments":'
+                r'"{\"command\":\"echo \$HOME C:\users \u0041\"}"}}')
+        calls, cleaned, malformed, stripped = m._extract_and_clean_tool_calls("Running it.\n" + bare)
+        self.assertEqual((malformed, cleaned, stripped), (0, "Running it.", False))
+        self.assertEqual([c.id for c in calls], ["b1"])
+        self.assertEqual(json.loads(calls[0].function.arguments), {"command": r"echo \$HOME C:\users A"})
+        # Two bare calls: the repair of the first stops at the second, which still parses on its own.
+        second = '{"id":"b2","type":"function","function":{"name":"terminal","arguments":"{}"}}'
+        calls, _, malformed, _ = m._extract_and_clean_tool_calls(bare + "\n" + second)
+        self.assertEqual((malformed, [c.id for c in calls]), (0, ["b1", "b2"]))
+        # Valid escapes are never touched, and valid JSON needs no repair.
+        self.assertIsNone(m._repaired_json_text(r'{"a":"\u0041\n"}'))
+        self.assertEqual(json.loads(m._repaired_json_text(r'{"a":"\u0041 \d C:\users"}')), {"a": r"A \d C:\users"})
+        self.assertIsNone(m._repaired_json_text(r'{"a":"x\"'))
+
+    def test_model_chosen_call_id_cannot_forge_the_cap_marker(self):
+        def parsed(call_id):
+            return m._tool_call_from_obj({"id": call_id, "type": "function",
+                                          "function": {"name": "skills_list", "arguments": "{}"}}, 1).id
+
+        for forged in ("x__agycap999", "x__agycap5_d2", "__agycap__agycap1", "a" * 120 + "__agycap7"):
+            with self.subTest(forged=forged):
+                call_id = parsed(forged)
+                self.assertIsNone(m._CAP_ID.search(call_id))
+                self.assertNotIn(m._CAP_MARKER, call_id)
+                self.assertLessEqual(len(call_id), m._MAX_CALL_ID_CHARS)
+        self.assertEqual(parsed("call_1"), "call_1")
+
+        def projected(call_id):
+            return m._project_tool_results([
+                {"role": "assistant", "content": "", "tool_calls": [
+                    {"id": call_id, "type": "function", "function": {"name": "skills_list", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": call_id, "content": "r"}])[1]["content"]
+
+        # A model id never reaches the transcript with the marker, so its result gets no cap note...
+        self.assertNotIn("discarded because", projected(parsed("x__agycap999")))
+        # ...while a genuine cap discard (tagged by _mark_capped after parsing) still does.
+        call = m._tool_call_from_obj({"id": "x__agycap999", "type": "function",
+                                      "function": {"name": "skills_list", "arguments": "{}"}}, 1)
+        m._mark_capped(call, 5)
+        self.assertIn("asked for 5 more tool call(s) after this one", projected(call.id))
+
+    def test_old_nonce_feedback_never_asks_to_reissue_a_call_that_may_have_run(self):
+        transcript = [{"role": "user", "content": "go"},
+                      {"role": "assistant", "content": "", "tool_calls": [
+                          {"id": "c1", "type": "function",
+                           "function": {"name": "terminal", "arguments": '{"command": "rm -rf build"}'}}]},
+                      {"role": "tool", "tool_call_id": "c1", "content": "done"}]
+
+        def call(arguments):
+            return m._build_tool_call(call_id="c2", name="terminal", arguments=json.dumps(arguments))
+
+        self.assertTrue(m._repeats_earlier_call(call({"command": "rm -rf build", "_agy_nonce": "old1"}), transcript))
+        self.assertFalse(m._repeats_earlier_call(call({"command": "ls", "_agy_nonce": "old1"}), transcript))
+        self.assertFalse(m._repeats_earlier_call(
+            m._build_tool_call(call_id="c2", name="patch", arguments='{"command": "rm -rf build"}'), transcript))
+        for rejections, guard in (({"stale_nonce_repeat": 1}, m._STALE_REPEAT_GUARD),
+                                  ({"stale_nonce": 1}, m._STALE_GUARD),
+                                  ({"stale_nonce": 1, "tool_not_offered": 1}, m._STALE_GUARD),
+                                  ({"missing_or_mismatched_nonce": 1}, m._REISSUE_GUARD)):
+            self.assertEqual(m._discard_guard(rejections), guard)
+        for guard in (m._STALE_REPEAT_GUARD, m._STALE_GUARD):
+            self.assertNotIn("re-issue", guard.lower())
+        self.assertIn("repeats a call already run", m._discard_summary({"stale_nonce_repeat": 1}, 0, False))
 
     def test_extract_tool_calls_preserves_embedded_close_tags_nested_braces_and_prose(self):
         open_tag = "<" + "tool_call>"
@@ -701,37 +844,92 @@ class AgainstFakeAgent(unittest.TestCase):
         self.assertIn("Empty! Wait", message.reasoning_content)
         self.assertEqual(message.tool_calls[0].function.name, "skills_list")
 
-    def test_leaked_prompt_envelope_strips_content_and_does_not_park_session(self):
+    def test_leaked_prompt_envelope_strips_content_and_parks_only_when_the_strip_was_clean(self):
+        # LEAK_ENVELOPE closes every block before its tool call: the strip is clean and the session
+        # parks. LEAK_ECHO_PROMPT's echoed request never closes (the tool call cuts it off), so reply
+        # text may be missing and the session is not reused.
         tools = [{"type": "function", "function": {"name": "skills_list", "description": "x",
                                                    "parameters": {"type": "object", "properties": {}}}}]
-        for trigger, expected_id in (("LEAK_ENVELOPE", "env_1"), ("LEAK_ECHO_PROMPT", "echo_1")):
-            with self.assertLogs(m.logger, level="INFO") as captured:
-                chunks = list(self.client.chat.completions.create(
-                    model="gemini-4-neon", messages=[{"role": "user", "content": trigger}], tools=tools,
-                    stream=True, timeout=60, agy_session_scope="scope-leak"))
-            content = "".join((c.choices[0].delta.content or "") for c in chunks if c.choices)
-            self.assertEqual(content, "")
-            final = next(c for c in chunks if c.choices and c.choices[0].finish_reason)
-            self.assertEqual(final.choices[0].finish_reason, "tool_calls")
-            self.assertEqual(final.choices[0].delta.tool_calls[0].id, expected_id)
-            self.assertEqual(final.choices[0].delta.tool_calls[0].function.name, "skills_list")
-            self.assertIsNone(self.client._idle, f"{trigger} stream must not park contaminated session")
-            log_text = "\n".join(captured.output)
-            self.assertIn("stripped leaked Antigravity prompt envelope markup", log_text)
-            self.assertIn("not parking the agy session (the reply leaked Antigravity prompt envelope markup)", log_text)
+        cut_log = ("not parking the agy session (the reply leaked Antigravity prompt envelope markup that "
+                   "never closed")
+        for trigger, expected_id, parks in (("LEAK_ENVELOPE", "env_1", True), ("LEAK_ECHO_PROMPT", "echo_1", False)):
+            for stream in (True, False):
+                scope = f"scope-leak-{trigger}-{stream}"
+                with self.subTest(trigger=trigger, stream=stream), \
+                        self.assertLogs(m.logger, level="INFO") as captured:
+                    reply = self.client.chat.completions.create(
+                        model="gemini-4-neon", messages=[{"role": "user", "content": trigger}], tools=tools,
+                        stream=stream, timeout=60, agy_session_scope=scope)
+                    if stream:
+                        chunks = list(reply)
+                        content = "".join((c.choices[0].delta.content or "") for c in chunks if c.choices)
+                        final = next(c for c in chunks if c.choices and c.choices[0].finish_reason)
+                        finish, calls = final.choices[0].finish_reason, final.choices[0].delta.tool_calls
+                    else:
+                        message = reply.choices[0].message
+                        content, finish, calls = message.content or "", reply.choices[0].finish_reason, message.tool_calls
+                    self.assertEqual(content, "")
+                    self.assertEqual(finish, "tool_calls")
+                    self.assertEqual((calls[0].id, calls[0].function.name), (expected_id, "skills_list"))
+                    self.assertEqual(scope in self.client._parked, parks)
+                log_text = "\n".join(captured.output)
+                self.assertIn("stripped leaked Antigravity prompt envelope markup", log_text)
+                self.assertEqual(cut_log in log_text, not parks)
 
-            with self.assertLogs(m.logger, level="INFO") as captured:
-                completion = self.client.chat.completions.create(
-                    model="gemini-4-neon", messages=[{"role": "user", "content": trigger}], tools=tools,
-                    timeout=60, agy_session_scope="scope-leak")
-            message = completion.choices[0].message
-            self.assertFalse(message.content)
-            self.assertEqual(message.tool_calls[0].id, expected_id)
-            self.assertEqual(message.tool_calls[0].function.name, "skills_list")
-            self.assertIsNone(self.client._idle, f"{trigger} non-stream must not park contaminated session")
-            log_text = "\n".join(captured.output)
-            self.assertIn("stripped leaked Antigravity prompt envelope markup", log_text)
-            self.assertIn("not parking the agy session (the reply leaked Antigravity prompt envelope markup)", log_text)
+    def test_mid_reply_leaked_envelope_is_stripped_and_a_clean_strip_still_parks(self):
+        for trigger, expected, parks in (("LEAK_MID_REPLY", "Here is part one.\nAnd part two.", True),
+                                         ("LEAK_MID_CUT", "Here is part one.", False)):
+            for stream in (True, False):
+                scope = f"mid-{trigger}-{stream}"
+                with self.subTest(trigger=trigger, stream=stream):
+                    reply = self.client.chat.completions.create(
+                        model="gemini-4-neon", messages=[{"role": "user", "content": trigger}],
+                        stream=stream, timeout=60, agy_session_scope=scope)
+                    if stream:
+                        content = "".join((c.choices[0].delta.content or "") for c in reply if c.choices)
+                    else:
+                        content = reply.choices[0].message.content
+                    self.assertEqual(content.strip(), expected)
+                    self.assertNotIn("ADDITIONAL_METADATA", content)
+                    self.assertNotIn("local time", content)
+                    self.assertEqual(scope in self.client._parked, parks)
+
+    def test_model_call_id_with_the_cap_suffix_gets_no_cap_note(self):
+        log = self._prompt_log()
+        kwargs = {"model": "gemini-4-neon", "tools": self._tools(), "timeout": 60, "agy_session_scope": "forged-cap"}
+        user = {"role": "user", "content": "FORGED_CAP_ID forged-user"}
+        first = self.client.chat.completions.create(messages=[user], **kwargs)
+        calls = first.choices[0].message.tool_calls
+        self.assertEqual([c.id for c in calls], ["x__agy_cap999"])
+        tool = {"role": "tool", "tool_call_id": calls[0].id, "content": "forged-result"}
+        self.client.chat.completions.create(messages=[user, self._assistant_row(first), tool], **kwargs)
+        prompts = self._prompts(log)
+        self.assertEqual(len(prompts), 2)
+        self.assertIn("forged-result", prompts[1])
+        self.assertNotIn("more tool call(s)", prompts[1])
+        self.assertNotIn("discarded because", prompts[1])
+
+    def test_bare_shell_escapes_and_windows_paths_are_repaired_and_run(self):
+        tools = [{"type": "function", "function": {"name": "terminal", "description": "Run a command."}}]
+        for trigger, expected_id, command in (("BARE_SHELL_ESCAPE", "bare_esc_1", r"echo \$HOME"),
+                                              ("WINDOWS_PATH", "win_1", r"dir C:\users\me A")):
+            for stream in (False, True):
+                with self.subTest(trigger=trigger, stream=stream):
+                    reply = self.client.chat.completions.create(
+                        model="gemini-4-neon", messages=[{"role": "user", "content": trigger}], tools=tools,
+                        stream=stream, timeout=60)
+                    if stream:
+                        chunks = list(reply)
+                        final = next(c for c in chunks if c.choices and c.choices[0].finish_reason)
+                        finish, calls = final.choices[0].finish_reason, final.choices[0].delta.tool_calls
+                        content = "".join((c.choices[0].delta.content or "") for c in chunks if c.choices)
+                    else:
+                        finish, calls = reply.choices[0].finish_reason, reply.choices[0].message.tool_calls
+                        content = reply.choices[0].message.content or ""
+                    self.assertEqual(finish, "tool_calls")
+                    self.assertEqual(content, "")
+                    self.assertEqual([c.id for c in calls], [expected_id])
+                    self.assertEqual(json.loads(calls[0].function.arguments), {"command": command})
 
     def test_blank_line_hint_is_scoped_to_execute_code(self):
         log = Path(self.tmp) / "prompts.jsonl"
@@ -1836,8 +2034,11 @@ class AgainstFakeAgent(unittest.TestCase):
         self.assertNotIn("_agy_nonce", calls[0].function.arguments)
         self.assertEqual(first.choices[0].finish_reason, "tool_calls")
         self.assertTrue(any("retrying once in the same agy session" in line for line in logs.output))
-        # Hermes is told the retry's prompt (the fake's context is 100 tokens per prompt) and both outputs.
-        self.assertEqual((first.usage.prompt_tokens, first.usage.completion_tokens), (200, 14))
+        # Both attempts were sent, so Hermes is told both uncached inputs (60 for the first prompt, 100
+        # for the retry), the retry's cached context (100) once, and both outputs.
+        self.assertEqual((first.usage.prompt_tokens, first.usage.completion_tokens), (60 + 100 + 100, 14))
+        self.assertEqual(first.usage.prompt_tokens_details.cached_tokens, 100)
+        self.assertEqual(first.usage.total_tokens, 260 + 14)
         helper = int(Path(self.pidfile).read_text())
         prompts = self._prompts(log)
         self.assertEqual(len(prompts), 2)
@@ -1862,6 +2063,41 @@ class AgainstFakeAgent(unittest.TestCase):
         self.assertIn("1 malformed tool call block", self._prompts(log)[-1])
         self.assertIsNotNone(self.client._idle)
 
+    def test_in_session_retry_of_a_split_prompt_keeps_the_ack_parts_input(self):
+        log = self._prompt_log()
+        os.environ["HERMES_AGY_ACP_MAX_PROMPT_BYTES"] = "3000"
+        body = "".join(f"filler {i}\n" for i in range(700)) + "AUTHORED MALFORMED_TOOL split-retry"
+        kwargs = {"model": "gemini-4-neon", "tools": self._tools(), "timeout": 60, "agy_session_scope": "split-retry"}
+        completion = self.client.chat.completions.create(messages=[{"role": "user", "content": body}], **kwargs)
+        self.assertEqual([c.id for c in completion.choices[0].message.tool_calls], ["retry_1"])
+        prompts = self._prompts(log)
+        self.assertIn("produced no tool call Hermes could run", prompts[-1])
+        acks = len(prompts) - 2  # every prompt but the final part and the retry
+        self.assertGreaterEqual(acks, 2)
+        # Prompt t of the session carries 100 * t tokens: the final part's and the retry's uncached
+        # input are 100 each, the retry's cached context is 100 * (acks + 1), and the ACK parts add
+        # their own uncached input on top.
+        self.assertEqual(completion.usage.prompt_tokens, _fake_ack_inputs(acks) + 100 + 100 + 100 * (acks + 1))
+        self.assertEqual(completion.usage.prompt_tokens_details.cached_tokens, 100 * (acks + 1))
+        self.assertEqual(completion.usage.completion_tokens, 7 * len(prompts))
+
+    def test_old_nonce_on_a_new_call_gets_neutral_feedback_without_reissue(self):
+        log = self._prompt_log()
+        kwargs = {"model": "gemini-4-neon", "tools": self._tools(), "timeout": 60, "agy_session_scope": "stale-new"}
+        user = {"role": "user", "content": "CALL_TOOL stale-new-user"}
+        first = self.client.chat.completions.create(messages=[user], **kwargs)
+        assistant = self._assistant_row(first)
+        tool = {"role": "tool", "tool_call_id": assistant["tool_calls"][0]["id"], "content": "OLD_NONCE_NEW_CALL result"}
+        second = self.client.chat.completions.create(messages=[user, assistant, tool], **kwargs)
+        self.assertEqual([c.id for c in second.choices[0].message.tool_calls], ["retry_1"])
+        prompts = self._prompts(log)
+        self.assertEqual(len(prompts), 3)
+        self.assertIn("produced no tool call Hermes could run: 1 tool call with an earlier turn's nonce.", prompts[2])
+        self.assertIn("None of it ran this round.", prompts[2])
+        self.assertIn(m._STALE_GUARD, prompts[2])
+        self.assertNotIn("repeats a call", prompts[2])
+        self.assertNotIn("re-issue", prompts[2].lower())
+
     def test_earlier_rounds_nonce_is_retried_and_unknown_nonces_stay_silent(self):
         log = self._prompt_log()
         kwargs = {"model": "gemini-4-neon", "tools": self._tools(), "timeout": 60, "agy_session_scope": "stale"}
@@ -1876,6 +2112,12 @@ class AgainstFakeAgent(unittest.TestCase):
         prompts = self._prompts(log)
         self.assertEqual(len(prompts), 3)
         self.assertIn("1 tool call with an earlier turn's nonce", prompts[2])
+        # The stale call copies round 1's skills_list call, which already ran: the model is told so
+        # and never asked to re-issue it.
+        self.assertIn("repeats a call already run in an earlier round", prompts[2])
+        self.assertIn(m._STALE_REPEAT_GUARD, prompts[2])
+        self.assertNotIn("re-issue", prompts[2].lower())
+        self.assertNotIn(m._REISSUE_GUARD, prompts[2])
 
         # A valid call beside one without any nonce of this session, copied from the transcript, runs,
         # but the session does not park (agy would hold a call Hermes never saw) and the copied call
@@ -2982,6 +3224,33 @@ class IsolationHygieneAndIntegration(unittest.TestCase):
             "gemini-4-neon", "gemini-4-carbon", "gemini-helium", "gemini-4-hydrogen",
             "claude-opus-5-5", "claude-sonnet-5-5",
         ])
+
+    def test_model_entries_fall_back_to_the_legacy_available_models_list(self):
+        legacy = {"sessionId": "s-legacy", "models": {"currentModelId": "claude-opus-5-5", "availableModels": [
+            {"modelId": "claude-opus-5-5", "name": "Claude Opus 5.5"},
+            {"modelId": "gemini-4-neon-high", "name": "Gemini 4 Neon (high)"},
+            {"modelId": "claude-sonnet-5-5"},
+            {"modelId": ""}, "not-a-dict",
+            {"modelId": "gemini-4-carbon-low", "name": "Gemini 4 Carbon (low)"},
+        ]}}
+        client = m.AgyACPClient(command=sys.executable, args=[FAKE], acp_cwd=self.tmp)
+        try:
+            with mock.patch.object(client, "_enter_session", return_value=(legacy, None)):
+                entries = client.list_model_entries(timeout_seconds=10)
+                ids = client.list_models(timeout_seconds=10)
+        finally:
+            client.close()
+        self.assertEqual(entries, [
+            {"id": "gemini-4-neon-high", "label": "Gemini 4 Neon (high)", "note": ""},
+            {"id": "gemini-4-carbon-low", "label": "Gemini 4 Carbon (low)", "note": ""},
+            {"id": "claude-opus-5-5", "label": "Claude Opus 5.5", "note": ""},
+            {"id": "claude-sonnet-5-5", "label": "claude-sonnet-5-5", "note": ""},
+        ])
+        self.assertEqual(ids, [e["id"] for e in entries])
+        # Every listed id is one model_selection accepts on that session.
+        for entry in entries:
+            request, _, chosen = m.model_selection(legacy, entry["id"])
+            self.assertEqual((request[0], chosen), ("session/set_model", entry["id"]))
 
     def test_profile_caches_discovery_and_status_supports_vision_aux_and_auth_handler(self):
         import io

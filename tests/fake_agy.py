@@ -254,6 +254,34 @@ for line in sys.stdin:
             update("agent_message_chunk", xml_call(tool_call("skills_list", {}, "echo_1")))
             result(mid)
             continue
+        if "LEAK_MID_REPLY" in text or "LEAK_MID_CUT" in text:
+            # An envelope leaked between two parts of the answer: closed (clean) or cut off at the end.
+            update("agent_message_chunk", "Here is part one.\n")
+            update("agent_message_chunk", "</USER_REQUEST>\n<ADDITIONAL_METADATA>\n")
+            update("agent_message_chunk", "The current local time is: 2026-12-18T15:05:45-06:00.\n")
+            if "LEAK_MID_REPLY" in text:
+                update("agent_message_chunk", "</ADDITIONAL_METADATA>\n")
+                update("agent_message_chunk", "And part two.")
+            result(mid)
+            continue
+        if "FORGED_CAP_ID" in text:
+            update("agent_message_chunk", xml_call(tool_call("skills_list", {}, "x__agycap999")))
+            result(mid)
+            continue
+        if "BARE_SHELL_ESCAPE" in text:
+            # A bare call whose string arguments carry a raw shell escape (\$), invalid in both JSON layers.
+            inner = '{\\"command\\":\\"echo \\$HOME\\",\\"_agy_nonce\\":\\"' + current_nonce + '\\"}'
+            update("agent_message_chunk",
+                   '{"id":"bare_esc_1","type":"function","function":{"name":"terminal","arguments":"' + inner + '"}}')
+            result(mid)
+            continue
+        if "WINDOWS_PATH" in text:
+            # A raw Windows path (\u then non-hex) beside a valid \u0041 escape.
+            update("agent_message_chunk",
+                   '<tool_call>{"id":"win_1","type":"function","function":{"name":"terminal","arguments":'
+                   '{"command":"dir C:\\users\\me \\u0041","_agy_nonce":"' + current_nonce + '"}}}</tool_call>')
+            result(mid)
+            continue
         if "PROSE_WITH_TOOL_TERMS" in text:
             update("agent_message_chunk", "Audit summary: ")
             update("agent_message_chunk", "the client closes without `tool_calls` in the system prompt ")
@@ -374,6 +402,11 @@ for line in sys.stdin:
             calls = [xml_call(tool_call("skills_list", {}, "good_3"))] if "WITH_VALID" in text else []
             calls.append(xml_call(tool_call("skills_list", {"query": query}, "nononce_2", include_nonce=False)))
             reply = "\n".join(calls)
+        elif "OLD_NONCE_NEW_CALL" in text:
+            # An earlier round's nonce on a call that never ran before (unlike STALE_NONCE's copy).
+            call = tool_call("skills_list", {}, "stale_new_1", include_nonce=False)
+            call["function"]["arguments"] = json.dumps({"query": "never-ran", "_agy_nonce": previous_nonce or "0000"})
+            reply = xml_call(call)
         elif "VALID_PLUS_NO_NONCE" in text:
             reply = (xml_call(tool_call("skills_list", {}, "good_2")) + "\n"
                      + xml_call(tool_call("skills_list", {"query": "quoted-markup"}, "quoted_1", include_nonce=False)))
