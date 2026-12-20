@@ -155,6 +155,17 @@ _UNSUPPORTED_FLAG_RE = re.compile(
     r"unrecognized\s+(?:flag|option|argument)|unsupported\s+(?:startup\s+)?flag|"
     r"invalid\s+(?:flag|option)|unexpected\s+argument|"
     r"(?:unknown|invalid|not\s+found)\s+agent\b|agent\s+[^\n]*not\s+found)")
+# Which flag a startup error names: the token right after the rejection phrase.
+_REJECTED_FLAG_RE = re.compile(
+    r"(?i)(?:flags?\s+provided\s+but\s+not\s+defined|unknown\s+(?:flag|option|argument)|"
+    r"unrecognized\s+(?:flag|option|argument)|unsupported\s+(?:startup\s+)?flag|"
+    r"invalid\s+(?:flag|option)|unexpected\s+argument)\s*:?\s*['\"`]?(-{1,2}[A-Za-z][\w-]*)")
+_REJECTED_AGENT_RE = re.compile(r"(?i)(?:unknown|invalid|not\s+found)\s+agent\b|agent\s+[^\n]*not\s+found")
+# The isolation flags are never dropped on a startup error: without them agy would run its own
+# tools, unsandboxed, with the user's customizations. The request fails instead of running degraded.
+_ISOLATION_FLAGS = frozenset({"agent", "sandbox", "include-default-customizations"})
+# Injected flags that only tune agy; an older agy that rejects one is retried without that one flag.
+_DROPPABLE_FLAGS = frozenset({"disable-telemetry"})
 _UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 _DATA_IMAGE_HEADER_RE = re.compile(r"^data:(image/[a-z0-9.+-]+);base64$", re.IGNORECASE)
 _ALLOWED_IMAGE_MIMES = frozenset({"image/png", "image/jpeg", "image/webp", "image/gif"})
@@ -253,8 +264,8 @@ class _Turn:
     managed_app_data_dir: Path | None = None
     spawn_cwd: str = ""
     isolated_workspace: bool = False
-    disable_optional_flags: bool = False
-    auto_injected_optional_flags: bool = False
+    omitted_flags: frozenset[str] = frozenset()
+    injected_flags: tuple[str, ...] = ()
     raw_text: str = ""
     owned_parse: bool = False
     dropped_pending: bool = False
@@ -310,17 +321,37 @@ def resolve_agy_command() -> str:
 _FORBIDDEN_ACP_ARG = "--dangerously-skip-permissions"
 
 
+def _flag_key(arg: str) -> str:
+    """``--Include_Default-Customizations=false`` -> ``include-default-customizations``."""
+    return arg.lstrip("-").split("=", 1)[0].strip().lower().replace("_", "-")
+
+
 def sanitize_acp_args(args: Any) -> tuple[list[str], bool]:
-    """Drop the auto-approve flag (bare or ``=value`` form); returns (args, removed_any)."""
+    """Drop the auto-approve flag (``-``/``_`` spelling, one or two dashes, bare or ``=value``).
+
+    Returns (args, removed_any).
+    """
+    forbidden = _flag_key(_FORBIDDEN_ACP_ARG)
     kept: list[str] = []
     removed = False
     for arg in args or ():
         text = str(arg)
-        if text == _FORBIDDEN_ACP_ARG or text.startswith(_FORBIDDEN_ACP_ARG + "="):
+        if text.startswith("-") and _flag_key(text) == forbidden:
             removed = True
             continue
         kept.append(text)
     return kept, removed
+
+
+def _rejected_flag(message: str) -> str | None:
+    """The one flag key a startup error rejects (``agent`` for an unknown agent), else ``None``.
+
+    ``None`` also when the error names several different flags: the caller must not guess.
+    """
+    keys = {_flag_key(match.group(1)) for match in _REJECTED_FLAG_RE.finditer(message)}
+    if _REJECTED_AGENT_RE.search(message):
+        keys.add("agent")
+    return next(iter(keys)) if len(keys) == 1 else None
 
 
 def timing_enabled() -> bool:
@@ -1779,24 +1810,67 @@ def _has_flag(args: list[str], *names: str) -> bool:
     return any(arg == name or arg.startswith(name + "=") for arg in args for name in names)
 
 
+def _pop_flag(args: list[str], key: str, *, takes_value: bool) -> tuple[list[str], list[str | None]]:
+    """Remove every ``-key``/``--key`` (``-`` or ``_`` spelled, bare, ``=value`` or, when *takes_value*,
+    ``key value``) from *args*. Returns ``(kept_args, removed_values)`` (``None`` for a bare flag)."""
+    kept: list[str] = []
+    values: list[str | None] = []
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        index += 1
+        if not (arg.startswith("-") and arg != "--" and _flag_key(arg) == key):
+            kept.append(arg)
+            continue
+        if "=" in arg:
+            values.append(arg.split("=", 1)[1])
+        elif takes_value and index < len(args):
+            values.append(args[index])
+            index += 1
+        else:
+            values.append(None)
+    return kept, values
+
+
+_TRUE_FLAG_VALUES = frozenset({"1", "t", "true", "yes", "on"})
+
+
 def _managed_acp_args(
-    acp_args: list[str], *, include_optional: bool = True, cache_root: Path | None = None,
-) -> tuple[list[str], Path | None, Path | None, Path | None, bool]:
+    acp_args: list[str], *, omit: frozenset[str] = frozenset(), cache_root: Path | None = None,
+) -> tuple[list[str], Path | None, Path | None, Path | None, tuple[str, ...]]:
     """Inject private isolation flags for ``agy acp`` without modifying custom wrappers or user dirs.
 
-    Returns ``(effective_args, managed_app_data_dir, managed_cli_dir, workspace_dir, injected_optional)``.
+    *omit* names injected flags to leave out after agy rejected them; only ``_DROPPABLE_FLAGS``
+    count, the isolation flags are always injected. A user ``--sandbox=false`` or ``--agent X`` is
+    replaced by ``--sandbox`` / the bridge agent (with a custom ``--gemini-dir``, where the bridge
+    agent cannot be written, ``--agent`` is refused instead).
+
+    Returns ``(effective_args, managed_app_data_dir, managed_cli_dir, workspace_dir, injected_flags)``
+    where *injected_flags* are the keys (``agent``, ``sandbox``, ...) of the optional flags added here.
     """
     if not isolation_enabled() or not acp_args or acp_args[0] != "acp":
-        return list(acp_args), None, None, None, False
+        return list(acp_args), None, None, None, ()
+    omit = frozenset(omit) & _DROPPABLE_FLAGS
     effective = list(acp_args)
+    injected: list[str] = []
+    effective, sandbox_values = _pop_flag(effective, "sandbox", takes_value=False)
+    if any(value is not None and value.strip().lower() not in _TRUE_FLAG_VALUES for value in sandbox_values):
+        logger.warning("Antigravity ACP replaced a user --sandbox=<false> with --sandbox: Hermes isolation "
+                       "keeps agy sandboxed (set HERMES_AGY_ACP_ISOLATE=0 to opt out).")
     user_set_gemini = _has_flag(effective, "--gemini-dir", "--gemini_dir")
     user_set_app = _has_flag(effective, "--app-data-dir", "--app_data_dir")
     user_set_cli = _has_flag(effective, "--cli_dir_name")
     managed_app: Path | None = None
     managed_cli: Path | None = None
     workspace_dir: Path | None = None
-    injected_optional = False
-    if not user_set_gemini:
+    if user_set_gemini:
+        if any(arg.startswith("-") and arg != "--" and _flag_key(arg) == "agent" for arg in effective):
+            # The bridge agent (tools: []) lives in the managed gemini dir, which a custom one replaces.
+            raise RuntimeError(
+                "Antigravity ACP isolation cannot honour a custom --agent together with a custom --gemini-dir: "
+                "the Hermes bridge agent cannot be installed there. Remove --agent, or set "
+                "HERMES_AGY_ACP_ISOLATE=0 to run agy unisolated on purpose.")
+    else:
         gemini_dir, app_data_dir, cli_dir, workspace_dir = _prepare_isolated_dirs(cache_root)
         effective.extend(["--gemini-dir", str(gemini_dir)])
         if not user_set_app:
@@ -1805,18 +1879,26 @@ def _managed_acp_args(
             if not user_set_cli:
                 effective.extend(["--cli_dir_name", _MANAGED_CLI_DIR])
                 managed_cli = cli_dir
-        if include_optional and not _has_flag(effective, "--agent"):
-            effective.extend(["--agent", _MANAGED_AGENT_NAME])
-            injected_optional = True
-    if not _has_flag(effective, "--disable-telemetry", "--disable_telemetry"):
+        effective, agent_values = _pop_flag(effective, "agent", takes_value=True)
+        if any(value != _MANAGED_AGENT_NAME for value in agent_values):
+            logger.warning("Antigravity ACP replaced a user --agent with the %s bridge agent: Hermes isolation "
+                           "runs agy without its native tools (set HERMES_AGY_ACP_ISOLATE=0 to opt out).",
+                           _MANAGED_AGENT_NAME)
+        effective.extend(["--agent", _MANAGED_AGENT_NAME])
+        injected.append("agent")
+    if "disable-telemetry" not in omit and not _has_flag(effective, "--disable-telemetry", "--disable_telemetry"):
         effective.append("--disable-telemetry")
-    if include_optional and not _has_flag(effective, "--sandbox"):
-        effective.append("--sandbox")
-        injected_optional = True
-    if include_optional and not _has_flag(effective, "--include-default-customizations", "--include_default_customizations"):
-        effective.append("--include-default-customizations=false")
-        injected_optional = True
-    return effective, managed_app, managed_cli, workspace_dir, injected_optional
+        injected.append("disable-telemetry")
+    effective.append("--sandbox")
+    injected.append("sandbox")
+    effective, custom_values = _pop_flag(effective, "include-default-customizations", takes_value=False)
+    if any(value is not None and value.strip().lower() in _TRUE_FLAG_VALUES for value in custom_values):
+        logger.warning("Antigravity ACP replaced a user --include-default-customizations=<true> with =false: "
+                       "Hermes isolation keeps agy free of default customizations (set "
+                       "HERMES_AGY_ACP_ISOLATE=0 to opt out).")
+    effective.append("--include-default-customizations=false")
+    injected.append("include-default-customizations")
+    return effective, managed_app, managed_cli, workspace_dir, tuple(injected)
 
 
 def _prune_logs(cli_dir: Path, keep: int = _LOG_KEEP_COUNT) -> None:
@@ -2031,7 +2113,7 @@ def fetch_agy_usage(provider: str) -> Any | None:
         if len(run.stdout) > 512_000:
             return None
         payload = json.loads(run.stdout)
-    except (OSError, subprocess.SubprocessError, ValueError, RecursionError):
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError, RecursionError):
         return None
     if not isinstance(payload, dict) or payload.get("status") != "SUCCESS":
         return None
@@ -2276,9 +2358,8 @@ class AgyACPClient(ACPClient):
         if stripped:
             logger.warning("%s removed %s from the ACP arguments: it auto-approves native agy "
                            "tools and would bypass Hermes approvals.", self.label, _FORBIDDEN_ACP_ARG)
-        include_optional = not (turn is not None and turn.disable_optional_flags)
-        acp_args, managed_app, managed_cli, workspace_dir, injected_optional = _managed_acp_args(
-            acp_args, include_optional=include_optional)
+        omit = turn.omitted_flags if turn is not None else frozenset()
+        acp_args, managed_app, managed_cli, workspace_dir, injected_flags = _managed_acp_args(acp_args, omit=omit)
         if managed_cli is not None:
             _prune_logs(managed_cli)
         command = self._acp_command
@@ -2315,7 +2396,7 @@ class AgyACPClient(ACPClient):
             if turn is not None:
                 turn.proc = proc
                 turn.managed_app_data_dir = managed_app
-                turn.auto_injected_optional_flags = injected_optional
+                turn.injected_flags = injected_flags
             cancelled = self._cancelled or (turn is not None and turn.stopped)
         if cancelled:
             try:
@@ -2555,27 +2636,38 @@ class AgyACPClient(ACPClient):
         allow_file_requests: bool = False, turn: _Turn | None = None,
     ) -> tuple[dict[str, Any], Any]:
         started = time.monotonic()
-        try:
-            return stack.enter_context(self._session(timeout_seconds, allow_file_requests=allow_file_requests))
-        except RuntimeError as exc:
-            if self._cancelled or (turn is not None and turn.stopped):
-                raise
-            if turn is None or not turn.auto_injected_optional_flags or turn.disable_optional_flags:
-                raise
-            if not _UNSUPPORTED_FLAG_RE.search(str(exc or "")):
-                raise
-            remaining = timeout_seconds
-            if math.isfinite(timeout_seconds):
-                remaining = timeout_seconds - (time.monotonic() - started)
-                if remaining <= 0:
+        remaining = timeout_seconds
+        while True:
+            try:
+                return stack.enter_context(self._session(remaining, allow_file_requests=allow_file_requests))
+            except RuntimeError as exc:
+                if self._cancelled or (turn is not None and turn.stopped):
                     raise
-            logger.warning("%s startup with isolated agent/sandbox flags failed (%s); retrying without them.",
-                           self.label, exc)
-            turn.disable_optional_flags = True
-            turn.auto_injected_optional_flags = False
-            turn.setup_ok = False  # never park a session that fell back without --agent/--sandbox
-            turn.proc = None
-            return stack.enter_context(self._session(remaining, allow_file_requests=allow_file_requests))
+                if turn is None or not turn.injected_flags:
+                    raise
+                message = str(exc or "")
+                if not _UNSUPPORTED_FLAG_RE.search(message):
+                    raise
+                # Retry only without the one injected flag agy named, and only if it is droppable.
+                # An unnamed flag, an isolation flag or a flag Hermes did not add fails the request.
+                flag = _rejected_flag(message)
+                if (flag is None or flag not in _DROPPABLE_FLAGS or flag not in turn.injected_flags
+                        or flag in turn.omitted_flags):
+                    named = f"--{flag}" if flag else "a startup flag it did not name"
+                    raise RuntimeError(
+                        f"{self.label} rejected {named} at startup, so the request was stopped instead of "
+                        "running agy without Hermes isolation (--agent, --sandbox, "
+                        "--include-default-customizations=false). Update agy, or set HERMES_AGY_ACP_ISOLATE=0 "
+                        f"to run it unisolated on purpose. agy said: {message}") from exc
+                if math.isfinite(timeout_seconds):
+                    remaining = timeout_seconds - (time.monotonic() - started)
+                    if remaining <= 0:
+                        raise
+                logger.warning("%s agy rejected --%s at startup (%s); retrying without that flag only.",
+                               self.label, flag, exc)
+                turn.omitted_flags = turn.omitted_flags | {flag}
+                turn.injected_flags = ()
+                turn.proc = None
 
     def list_model_entries(self, *, timeout_seconds: float = 30.0) -> list[dict[str, str]]:
         """``[{id, label, note}]`` from the account's ``session/new`` model option."""
@@ -2616,6 +2708,33 @@ class AgyACPClient(ACPClient):
     def list_models(self, *, timeout_seconds: float = 15.0) -> list[str]:
         """Return advertised model ids while honouring isolation, startup fallback and cleanup."""
         return [entry["id"] for entry in self.list_model_entries(timeout_seconds=timeout_seconds)]
+
+    def _pin_default_mode(self, session: dict[str, Any], session_id: str, request: Any) -> None:
+        """Pin the session mode to ``default`` or raise: agy's native tools must never run unasked."""
+        mode_option = _config_option(session, "mode")
+        offered = _option_values(mode_option)
+        current = (mode_option or {}).get("currentValue")
+        if "default" not in offered:
+            raise RuntimeError(
+                f"{self.label} does not offer session mode 'default' (offered: {offered or 'none'}; current: "
+                f"{current!r}), so the request was stopped: Hermes will not run agy's native tools in a mode "
+                "that may edit without asking.")
+        if current == "default":
+            return
+        try:
+            pinned = request("session/set_config_option",
+                             {"sessionId": session_id, "configId": "mode", "value": "default"})
+        except TimeoutError:
+            raise
+        except (RuntimeError, OSError) as exc:
+            raise RuntimeError(
+                f"{self.label} could not pin session mode to 'default' (it stays {current!r}), so the request "
+                f"was stopped: {exc}") from exc
+        if isinstance(pinned, dict) and isinstance(pinned.get("configOptions"), list):
+            now = (_config_option({"configOptions": pinned["configOptions"]}, "mode") or {}).get("currentValue")
+            if now is not None and now != "default":
+                raise RuntimeError(
+                    f"{self.label} kept session mode {now!r} after the pin to 'default', so the request was stopped.")
 
     def _run_prompt(self, prompt_text: str, *, timeout_seconds: float, model: str | None = None) -> tuple[str, str]:
         turn = _TURN.get() or _Turn()
@@ -2698,20 +2817,11 @@ class AgyACPClient(ACPClient):
                                  self.label, chosen or model, effort)
                 elif effort:
                     logger.warning("%s does not offer thought_level %r; using the session default.", self.label, effort)
-                # Pin the session mode to "default" (ask-before-edits) whenever agy offers it:
-                # the mode is the only mechanical brake on agy's native tools — in "accept-edits"
-                # they edit without asking anyone — and the session would otherwise inherit
-                # whatever mode the user's own agy settings default to.
-                mode_option = _config_option(session, "mode")
-                if mode_option is not None and "default" in _option_values(mode_option) \
-                        and mode_option.get("currentValue") != "default":
-                    try:
-                        request("session/set_config_option",
-                                {"sessionId": session_id, "configId": "mode", "value": "default"})
-                    except (RuntimeError, TimeoutError, OSError) as exc:
-                        logger.warning("%s mode pin to 'default' failed; session mode stays %r: %s",
-                                       self.label, mode_option.get("currentValue"), exc)
-                        turn.setup_ok = False
+                # Pin the session mode to "default" (ask-before-edits), fail-closed: the mode is the
+                # only mechanical brake on agy's native tools — in "accept-edits" they edit without
+                # asking anyone — and the session would otherwise inherit whatever mode the user's
+                # own agy settings default to. A session that cannot be pinned is not used.
+                self._pin_default_mode(session, session_id, request)
             if timing_enabled():
                 logger.info("%s timing session+selection=%.3fs", self.label, time.perf_counter() - session_started)
             if reusing:

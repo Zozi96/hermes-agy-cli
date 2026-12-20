@@ -279,6 +279,15 @@ class PureHelpers(unittest.TestCase):
         self.assertEqual(m.sanitize_acp_args(["acp", "--agent", "x"]), (["acp", "--agent", "x"], False))
         self.assertEqual(m.sanitize_acp_args(None), ([], False))
 
+    def test_sanitize_acp_args_strips_the_underscore_spelling_too(self):
+        for flag in ("--dangerously_skip_permissions", "--dangerously_skip_permissions=true",
+                     "-dangerously-skip-permissions", "--Dangerously_Skip-Permissions=1"):
+            with self.subTest(flag=flag):
+                self.assertEqual(m.sanitize_acp_args(["acp", flag, "--sandbox"]), (["acp", "--sandbox"], True))
+        # A value that merely mentions the flag is not the flag.
+        self.assertEqual(m.sanitize_acp_args(["acp", "--note", "dangerously_skip_permissions"]),
+                         (["acp", "--note", "dangerously_skip_permissions"], False))
+
     def test_normalize_effort(self):
         self.assertEqual([m.normalize_effort(e) for e in ("none", "minimal", "low", "high", "max", "", "weird")],
                          [None, "low", "low", "high", "xhigh", None, None])
@@ -535,7 +544,8 @@ class AgainstFakeAgent(unittest.TestCase):
                                                  "FAKE_AGY_NO_LEVELS_AFTER_MODEL", "HERMES_AGY_ACP_IDLE_SECONDS",
                                                  "FAKE_AGY_CLOSE_LOG", "FAKE_AGY_FAIL_ON_FLAG", "FAKE_AGY_SESSION_ID",
                                                  "HERMES_AGY_ACP_ISOLATE", "HERMES_AGY_ACP_KEEP_HISTORY",
-                                                 "FAKE_AGY_RETRY_FAILS")}
+                                                 "FAKE_AGY_RETRY_FAILS", "FAKE_AGY_MODE_VALUES",
+                                                 "FAKE_AGY_MODE_PIN")}
         os.environ["OPENAI_API_KEY"] = "sk-test-not-real"
         os.environ["FAKE_AGY_CHILD_PIDFILE"] = self.pidfile
         os.environ.pop("FAKE_AGY_HANG", None)
@@ -549,7 +559,9 @@ class AgainstFakeAgent(unittest.TestCase):
         os.environ.pop("HERMES_AGY_ACP_ISOLATE", None)
         os.environ.pop("HERMES_AGY_ACP_KEEP_HISTORY", None)
         os.environ.pop("FAKE_AGY_RETRY_FAILS", None)
-        self.client = m.AgyACPClient(command=sys.executable, args=[FAKE], acp_cwd=self.tmp)
+        os.environ.pop("FAKE_AGY_MODE_VALUES", None)
+        os.environ.pop("FAKE_AGY_MODE_PIN", None)
+        self.client =m.AgyACPClient(command=sys.executable, args=[FAKE], acp_cwd=self.tmp)
 
     def tearDown(self):
         try:
@@ -590,6 +602,23 @@ class AgainstFakeAgent(unittest.TestCase):
         os.environ["FAKE_AGY_MODE"] = "accept-edits"
         state = self._state(self._ask(model="gemini-4-neon"))
         self.assertEqual(state["mode"], "default")
+
+    def test_request_fails_when_the_session_mode_cannot_be_pinned(self):
+        os.environ["FAKE_AGY_MODE"] = "accept-edits"
+        cases = (
+            ({"FAKE_AGY_MODE_PIN": "fail"}, "could not pin session mode"),
+            ({"FAKE_AGY_MODE_PIN": "ignore"}, "kept session mode 'accept-edits'"),
+            ({"FAKE_AGY_MODE_VALUES": "accept-edits,plan"}, "does not offer session mode 'default'"),
+            ({"FAKE_AGY_MODE_VALUES": ""}, "does not offer session mode 'default'"),
+        )
+        for env, expected in cases:
+            with self.subTest(env=env), mock.patch.dict(os.environ, env):
+                with self.assertRaises(RuntimeError) as caught:
+                    self.client.chat.completions.create(
+                        model="gemini-4-neon", messages=[{"role": "user", "content": "hi"}],
+                        timeout=60, agy_session_scope="mode-scope")
+                self.assertIn(expected, str(caught.exception))
+                self.assertIsNone(self.client._idle, "an unpinned session must never be parked")
 
     def test_auto_approve_flag_never_reaches_the_child(self):
         flagged = m.AgyACPClient(command=sys.executable,
@@ -2009,12 +2038,17 @@ class AccountUsageAndStreamingDecision(unittest.TestCase):
             mock.Mock(return_value=bad_json),
             mock.Mock(return_value=SimpleNamespace(stdout=" " * 600_000)),
             mock.Mock(return_value=SimpleNamespace(stdout=json.dumps({"status": "ERROR"}))),
+            mock.Mock(return_value=SimpleNamespace(stdout=None)),  # non-string stdout: TypeError fails open
+            mock.Mock(return_value=SimpleNamespace(stdout=12345)),
         ]
         for run_mock in cases:
             with mock.patch.object(m.shutil, "which", return_value="/synthetic/agy.cmd"), \
                     mock.patch.object(m.subprocess, "run", run_mock):
                 self.assertIsNone(m.fetch_agy_usage("agy-cli"))
+        # which=None must mean "not launched" everywhere: also stub the
+        # ~/.local/bin fallback, which finds a real agy on dev machines.
         with mock.patch.object(m.shutil, "which", return_value=None), \
+                mock.patch.object(m, "_is_executable_file", return_value=False), \
                 mock.patch.object(m.subprocess, "run") as not_launched:
             self.assertIsNone(m.fetch_agy_usage("agy-cli"))
         not_launched.assert_not_called()
@@ -2258,34 +2292,133 @@ class IsolationHygieneAndIntegration(unittest.TestCase):
         self.assertIn("--disable-telemetry", u_args)
 
         # Non-acp argv (e.g. test script) and HERMES_AGY_ACP_ISOLATE=0 stay untouched.
-        self.assertEqual(m._managed_acp_args([FAKE], cache_root=cache_root), ([FAKE], None, None, None, False))
+        self.assertEqual(m._managed_acp_args([FAKE], cache_root=cache_root), ([FAKE], None, None, None, ()))
         with mock.patch.dict(os.environ, {"HERMES_AGY_ACP_ISOLATE": "0"}):
-            self.assertEqual(m._managed_acp_args(["acp"], cache_root=cache_root), (["acp"], None, None, None, False))
+            self.assertEqual(m._managed_acp_args(["acp"], cache_root=cache_root), (["acp"], None, None, None, ()))
 
-    def test_startup_fallback_retries_only_on_unsupported_flag_and_never_parks(self):
-        def fake_managed(acp_args, *, include_optional=True, cache_root=None):
+    def test_isolation_neutralizes_user_sandbox_false_and_user_agent(self):
+        cache_root = Path(self.tmp) / "cache-root"
+        os.environ.pop("HERMES_AGY_ACP_ISOLATE", None)
+        for user_args in (["--sandbox=false"], ["--sandbox=0"], ["--sandbox=no"], ["-sandbox=False"],
+                          ["--sandbox"], ["--sandbox=true"]):
+            with self.subTest(user_args=user_args):
+                args, *_, injected = m._managed_acp_args(["acp", *user_args], cache_root=cache_root)
+                self.assertEqual([a for a in args if a.lstrip("-").lower().startswith("sandbox")], ["--sandbox"])
+                self.assertIn("sandbox", injected)
+        for user_args in (["--agent", "yolo"], ["--agent=yolo"], ["-agent", "yolo"], ["--agent", "hermes-bridge"]):
+            with self.subTest(user_args=user_args):
+                with self.assertLogs(m.logger.name, level="WARNING") if "yolo" in user_args[-1] else \
+                        contextlib.nullcontext():
+                    args, *_ = m._managed_acp_args(["acp", *user_args], cache_root=cache_root)
+                self.assertNotIn("yolo", args)
+                self.assertNotIn("--agent=yolo", args)
+                agent_at = [i for i, a in enumerate(args) if a.lstrip("-").startswith("agent")]
+                self.assertEqual(len(agent_at), 1)
+                self.assertEqual(args[agent_at[0]:agent_at[0] + 2], ["--agent", "hermes-bridge"])
+        for user_args in (["--include-default-customizations=true"], ["--include_default_customizations"]):
+            with self.subTest(user_args=user_args):
+                args, *_ = m._managed_acp_args(["acp", *user_args], cache_root=cache_root)
+                self.assertEqual(
+                    [a for a in args if "include" in a and "customizations" in a],
+                    ["--include-default-customizations=false"])
+        # With a custom --gemini-dir the bridge agent cannot be installed, so a user --agent is refused.
+        with self.assertRaisesRegex(RuntimeError, "custom --agent"):
+            m._managed_acp_args(["acp", "--gemini-dir", str(Path(self.tmp) / "g"), "--agent", "yolo"],
+                                cache_root=cache_root)
+        # HERMES_AGY_ACP_ISOLATE=0 leaves the user's own choices alone.
+        with mock.patch.dict(os.environ, {"HERMES_AGY_ACP_ISOLATE": "0"}):
+            raw = ["acp", "--sandbox=false", "--agent", "yolo"]
+            self.assertEqual(m._managed_acp_args(raw, cache_root=cache_root), (raw, None, None, None, ()))
+
+    @staticmethod
+    def _fake_managed(spawns: list):
+        def fake_managed(acp_args, *, omit=frozenset(), cache_root=None):
+            spawns.append(frozenset(omit))
             out = list(acp_args)
-            if include_optional:
-                out.extend(["--agent", "hermes-bridge", "--sandbox", "--include-default-customizations=false"])
-            return out, None, None, None, include_optional
+            injected = []
+            if "disable-telemetry" not in omit:
+                out.append("--disable-telemetry")
+                injected.append("disable-telemetry")
+            out.extend(["--agent", "hermes-bridge", "--sandbox", "--include-default-customizations=false"])
+            injected.extend(["agent", "sandbox", "include-default-customizations"])
+            return out, None, None, None, tuple(injected)
+        return fake_managed
 
+    def test_startup_retry_drops_only_the_rejected_non_isolation_flag(self):
+        spawns: list = []
         client = m.AgyACPClient(command=sys.executable, args=[FAKE], acp_cwd=self.tmp)
-        with mock.patch.object(m, "_managed_acp_args", side_effect=fake_managed), \
-                mock.patch.dict(os.environ, {"FAKE_AGY_FAIL_ON_FLAG": "--agent"}):
+        with mock.patch.object(m, "_managed_acp_args", side_effect=self._fake_managed(spawns)), \
+                mock.patch.dict(os.environ, {"FAKE_AGY_FAIL_ON_FLAG": "--disable-telemetry"}):
             try:
                 with self.assertLogs(m.logger.name, level="WARNING") as logs:
                     completion = client.chat.completions.create(
-                        model="gemini-4-neon", messages=[{"role": "user", "content": "hi"}],
-                        timeout=60, agy_session_scope="degraded-scope")
-                self.assertIsNone(client._idle, "degraded fallback session must never be parked")
+                        model="gemini-4-neon", messages=[{"role": "user", "content": "hi"}], timeout=60)
             finally:
                 client.close()
         state = json.loads(completion.choices[0].message.content[len("STATE "):])
-        self.assertNotIn("--agent", state["argv"])
-        self.assertNotIn("--sandbox", state["argv"])
-        self.assertNotIn("--include-default-customizations=false", state["argv"])
-        self.assertTrue(any("retrying without them" in line for line in logs.output))
+        self.assertNotIn("--disable-telemetry", state["argv"])
+        for kept in ("--agent", "hermes-bridge", "--sandbox", "--include-default-customizations=false"):
+            self.assertIn(kept, state["argv"])
+        self.assertEqual(spawns, [frozenset(), frozenset({"disable-telemetry"})])
+        self.assertTrue(any("retrying without that flag only" in line for line in logs.output))
 
+    def test_startup_rejecting_an_isolation_flag_fails_instead_of_running_degraded(self):
+        for flag in ("--agent", "--sandbox", "--include-default-customizations"):
+            with self.subTest(flag=flag):
+                spawns: list = []
+                client = m.AgyACPClient(command=sys.executable, args=[FAKE], acp_cwd=self.tmp)
+                with mock.patch.object(m, "_managed_acp_args", side_effect=self._fake_managed(spawns)), \
+                        mock.patch.dict(os.environ, {"FAKE_AGY_FAIL_ON_FLAG": flag}):
+                    try:
+                        with self.assertRaises(RuntimeError) as caught:
+                            client.chat.completions.create(
+                                model="gemini-4-neon", messages=[{"role": "user", "content": "hi"}],
+                                timeout=60, agy_session_scope="isolation-scope")
+                        self.assertIsNone(client._idle)
+                    finally:
+                        client.close()
+                self.assertIn(f"rejected {flag} at startup", str(caught.exception))
+                self.assertIn("HERMES_AGY_ACP_ISOLATE=0", str(caught.exception))
+                self.assertEqual(spawns, [frozenset()], "no degraded second spawn")
+
+    def test_ambiguous_startup_flag_error_fails_without_retry(self):
+        for message in (
+            "Antigravity ACP session/new failed: flags provided but not defined",
+            "Antigravity ACP process exited early: invalid option",
+            "Antigravity ACP session/new failed: unknown flag --disable-telemetry; unknown flag --sandbox",
+            "Antigravity ACP session/new failed: unknown flag: --gemini-dir",
+        ):
+            with self.subTest(message=message):
+                client = m.AgyACPClient(command=sys.executable, args=[FAKE], acp_cwd=self.tmp)
+                turn = m._Turn(injected_flags=("disable-telemetry", "agent", "sandbox"))
+                stack = m.contextlib.ExitStack()
+                calls = 0
+
+                def fail(budget, *, allow_file_requests=False):
+                    nonlocal calls
+                    calls += 1
+                    raise RuntimeError(message)
+
+                try:
+                    with mock.patch.object(client, "_session", side_effect=fail):
+                        with self.assertRaisesRegex(RuntimeError, "request was stopped instead of running agy"):
+                            client._enter_session(stack, 10.0, allow_file_requests=False, turn=turn)
+                    self.assertEqual(calls, 1)
+                    self.assertEqual(turn.omitted_flags, frozenset())
+                finally:
+                    stack.close()
+                    client.close()
+
+    def test_rejected_flag_parsing(self):
+        self.assertEqual(m._rejected_flag("unsupported startup flag --disable-telemetry"), "disable-telemetry")
+        self.assertEqual(m._rejected_flag("flag provided but not defined: -include_default_customizations"),
+                         "include-default-customizations")
+        self.assertEqual(m._rejected_flag("Error: unknown flag: '--sandbox'"), "sandbox")
+        self.assertEqual(m._rejected_flag("agent hermes-bridge not found"), "agent")
+        self.assertIsNone(m._rejected_flag("unknown flag"))
+        self.assertIsNone(m._rejected_flag("unknown flag --sandbox; unknown agent x"))
+
+    def test_startup_errors_that_are_not_flag_rejections_never_retry(self):
         # Timeouts, auth errors, and generic startup crashes must NEVER drop isolation flags.
         for exc in (
             TimeoutError("Timed out waiting for Antigravity ACP response to session/new."),
@@ -2294,7 +2427,7 @@ class IsolationHygieneAndIntegration(unittest.TestCase):
         ):
             with self.subTest(exc=type(exc).__name__):
                 client2 = m.AgyACPClient(command=sys.executable, args=[FAKE], acp_cwd=self.tmp)
-                turn = m._Turn(auto_injected_optional_flags=True)
+                turn = m._Turn(injected_flags=("disable-telemetry", "agent", "sandbox"))
                 stack = m.contextlib.ExitStack()
                 calls = 0
 
@@ -2308,7 +2441,7 @@ class IsolationHygieneAndIntegration(unittest.TestCase):
                         with self.assertRaises(type(exc)):
                             client2._enter_session(stack, 10.0, allow_file_requests=False, turn=turn)
                     self.assertEqual(calls, 1)
-                    self.assertFalse(turn.disable_optional_flags)
+                    self.assertEqual(turn.omitted_flags, frozenset())
                 finally:
                     stack.close()
                     client2.close()
@@ -2319,7 +2452,7 @@ class IsolationHygieneAndIntegration(unittest.TestCase):
         real_cwd = Path(self.tmp) / "real-repo"
         real_cwd.mkdir()
         prompt_log = Path(self.tmp) / "iso-prompts.jsonl"
-        with mock.patch.object(m, "_managed_acp_args", return_value=([FAKE], None, None, ws_dir, False)), \
+        with mock.patch.object(m, "_managed_acp_args", return_value=([FAKE], None, None, ws_dir, ())), \
                 mock.patch("agent.acp_client.resolve_agent_cwd", return_value=str(real_cwd)), \
                 mock.patch.dict(os.environ, {"FAKE_AGY_PROMPT_LOG": str(prompt_log)}):
             client = m.AgyACPClient(command=sys.executable, args=[FAKE])
@@ -2337,7 +2470,7 @@ class IsolationHygieneAndIntegration(unittest.TestCase):
 
         # Explicit acp_cwd does not isolate the workspace or add the preamble line.
         explicit_log = Path(self.tmp) / "explicit-prompts.jsonl"
-        with mock.patch.object(m, "_managed_acp_args", return_value=([FAKE], None, None, ws_dir, False)), \
+        with mock.patch.object(m, "_managed_acp_args", return_value=([FAKE], None, None, ws_dir, ())), \
                 mock.patch.dict(os.environ, {"FAKE_AGY_PROMPT_LOG": str(explicit_log)}):
             client2 = m.AgyACPClient(command=sys.executable, args=[FAKE], acp_cwd=str(real_cwd))
             try:

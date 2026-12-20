@@ -7,6 +7,8 @@ Hermes ``<tool_call>`` block. With ``FAKE_AGY_CHILD_PIDFILE`` set it starts a lo
 Process (like agy's own helpers) and writes its pid there; ``FAKE_AGY_HANG=1`` makes
 ``session/prompt`` never answer. ``FAKE_AGY_PROMPT_LOG`` appends every prompt text to that file
 (one JSON string per line); ``FAKE_AGY_MAX_BYTES`` cuts longer prompts the way agy does.
+``FAKE_AGY_MODE_VALUES`` sets the offered session modes (empty: no mode option) and
+``FAKE_AGY_MODE_PIN=fail|ignore`` makes the mode change error out or be silently ignored.
 """
 
 import json
@@ -61,12 +63,15 @@ def request(method, params, request_id):
 def options():
     levels = [{"id": "thought_level", "category": "thought_level", "type": "select",
                "currentValue": state["thought_level"], "options": [{"value": v, "name": v} for v in state["levels"]]}]
+    # FAKE_AGY_MODE_VALUES overrides the offered modes (comma list; empty string offers no mode option).
+    modes = os.environ.get("FAKE_AGY_MODE_VALUES", "default,accept-edits,plan")
+    mode = [{"id": "mode", "category": "mode", "type": "select", "currentValue": state["mode"],
+             "options": [{"value": v, "name": v} for v in modes.split(",") if v]}] if modes else []
     return [
         {"id": "model", "category": "model", "type": "select", "currentValue": state["model"],
          "options": [{"value": v, "name": v} for v in ("gemini-4-neon", "gemini-4-carbon", "claude-opus-5-5")]},
         *(levels if state["levels"] else []),  # the Orchestrator models offer no thought_level at all
-        {"id": "mode", "category": "mode", "type": "select", "currentValue": state["mode"],
-         "options": [{"value": v, "name": v} for v in ("default", "accept-edits", "plan")]},
+        *mode,
     ]
 
 
@@ -131,6 +136,12 @@ for line in sys.stdin:
         if config_id == "thought_level" and value not in state["levels"]:
             state["failed_thought_level"] += 1
             error(mid, f"unknown thought_level {value}")
+            continue
+        if config_id == "mode" and os.environ.get("FAKE_AGY_MODE_PIN") == "fail":
+            error(mid, "mode change refused")
+            continue
+        if config_id == "mode" and os.environ.get("FAKE_AGY_MODE_PIN") == "ignore":
+            send({"jsonrpc": "2.0", "id": mid, "result": {"configOptions": options()}})
             continue
         state[config_id] = value
         if config_id == "model" and os.environ.get("FAKE_AGY_NO_HIGH_AFTER_MODEL") == "1":
