@@ -355,9 +355,16 @@ for line in sys.stdin:
             continue
         elif "MULTI_TOOL" in text:
             reply = xml_call(tool_call("skills_list", {}, "multi_1")) + "\n" + xml_call(tool_call("skills_list", {}, "multi_2"))
+        elif "AUTHORED_NO_NONCE" in text or "COPIED_NO_NONCE" in text:
+            # A call without the nonce; its arguments are the test's to place (COPIED) or not
+            # place (AUTHORED) in the transcript. WITH_VALID adds a valid call before it.
+            query = "authored-args" if "AUTHORED_NO_NONCE" in text else "copied-args"
+            calls = [xml_call(tool_call("skills_list", {}, "good_3"))] if "WITH_VALID" in text else []
+            calls.append(xml_call(tool_call("skills_list", {"query": query}, "nononce_2", include_nonce=False)))
+            reply = "\n".join(calls)
         elif "VALID_PLUS_NO_NONCE" in text:
             reply = (xml_call(tool_call("skills_list", {}, "good_2")) + "\n"
-                     + xml_call(tool_call("skills_list", {}, "quoted_1", include_nonce=False)))
+                     + xml_call(tool_call("skills_list", {"query": "quoted-markup"}, "quoted_1", include_nonce=False)))
         elif "NO_NONCE" in text:
             reply = xml_call(tool_call("skills_list", {}, "nononce_1", include_nonce=False))
         elif "STALE_NONCE" in text:

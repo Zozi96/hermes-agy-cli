@@ -76,6 +76,8 @@ _PART_HEADER_RESERVE = 400
 # foreground command for up to 600 s and one batch can chain several, so 300 s expired right as
 # 300 s test runs ended. ``HERMES_AGY_ACP_IDLE_SECONDS`` overrides.
 _IDLE_SECONDS = 1800.0
+# Parked sessions kept per client, one per session scope; the least recently parked is evicted.
+_PARK_POOL_SIZE = 4
 _REUSE_OFF = {"0", "false", "no", "off"}
 _ISOLATE_OFF = _REUSE_OFF
 _KEEP_HISTORY_ON = {"1", "true", "yes", "on"}
@@ -240,6 +242,8 @@ class _Continuation:
     notice: str = ""
     # Nonces earlier rounds of this session issued: a call carrying one was written by the model.
     nonces: frozenset[str] = frozenset()
+    # The session scope this channel is parked under in the client's pool.
+    scope: str = ""
 
 
 @dataclass
@@ -613,12 +617,14 @@ def _short_hash(value: Any) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
 
 
-# Rejections agy may be told about, and only for markup that carries a nonce this session issued.
-# Markup without one may be quoted from a page, file or tool result, and the nonce exists so such
-# markup never runs. Telling the model it "did not run" would invite it to repeat it with the
-# nonce, so it is dropped silently, never triggers the in-session retry, and keeps the session
-# from parking (agy would hold a call Hermes never saw).
+# Rejections agy may be told about, and only for markup the model evidently wrote: markup that
+# carries a nonce this session issued, or a call missing this turn's nonce whose arguments appear
+# nowhere in the request's transcript or tool results. Other markup may be quoted from a page,
+# file or tool result, and the nonce exists so such markup never runs. Telling the model it "did
+# not run" would invite it to repeat it with the nonce, so it is dropped silently, never triggers
+# the in-session retry, and keeps the session from parking (agy would hold a call Hermes never saw).
 _DISCARD_REASONS = {
+    "missing_or_mismatched_nonce": ("tool call without this turn's nonce", "tool calls without this turn's nonce"),
     "stale_nonce": ("tool call with an earlier turn's nonce", "tool calls with an earlier turn's nonce"),
     "tool_not_offered": ("call to a tool Hermes did not offer", "calls to tools Hermes did not offer"),
     "invalid_json_arguments": ("tool call with invalid JSON arguments", "tool calls with invalid JSON arguments"),
@@ -630,6 +636,51 @@ _REISSUE_GUARD = "Re-issue only calls you mean to make; never repeat tool markup
 
 def _nonce_marks(text: str, nonces: tuple[str, ...]) -> int:
     return sum(text.count(nonce) for nonce in nonces)
+
+
+# Whitespace and backslashes are dropped before the quoted-markup check, so differences in JSON
+# spacing or escaping depth (arguments quoted as a JSON string, a tool result that is itself
+# JSON) cannot hide a copy. Over-matching only errs toward the silent drop.
+_SQUASH_RE = re.compile(r"[\s\\]+")
+
+
+def _squash(text: str) -> str:
+    return _SQUASH_RE.sub("", text)
+
+
+def _json_text(value: Any) -> str:
+    try:
+        return json.dumps(value, ensure_ascii=False, default=str)
+    except (TypeError, ValueError, RecursionError):
+        return str(value)
+
+
+def _request_text(messages: Any) -> str:
+    """Squashed text of everything the request showed agy: message contents, tool results and
+    earlier tool call arguments."""
+    parts: list[str] = []
+    for message in messages or []:
+        if not isinstance(message, dict):
+            continue
+        content = message.get("content")
+        parts.append(content if isinstance(content, str) else _json_text(content))
+        for call in message.get("tool_calls") or []:
+            arguments = _call_arguments(call)
+            parts.append(arguments if isinstance(arguments, str) else _json_text(arguments))
+    return _squash("\n".join(parts))
+
+
+def _quoted_in(raw_arguments: str, request_text: str) -> bool:
+    """Whether a call's arguments, as emitted, appear in *request_text* (see ``_request_text``)."""
+    needles = {_squash(raw_arguments)}
+    try:
+        parsed = json.loads(raw_arguments)
+    except (TypeError, ValueError, RecursionError):
+        parsed = None
+    if parsed is not None:
+        needles.add(_squash(json.dumps(parsed, ensure_ascii=False)))
+        needles.add(_squash(json.dumps(parsed)))
+    return any(needle in request_text for needle in needles)
 
 
 def _discard_summary(rejections: dict[str, int], malformed: int, unfinished: bool) -> str:
@@ -951,6 +1002,14 @@ def _with_tool_guidance(header: str, tools: frozenset[str], nonce: str = "") -> 
                     "multi_select for checkboxes or omit choices for free text. Respect skipped/cancelled answers; "
                     "approvals belong to Hermes.\n\n" + guidance)
     return header + "\n\n" + guidance
+
+
+def _reused_tool_rules() -> str:
+    """A compact reminder of the tool-call format for reused rounds; the full guidance went in turn 1."""
+    return ("Tool rules still apply: call only the offered Hermes tools (never native Antigravity tools), "
+            'each as <tool_call>{"id": "...", "type": "function", "function": {"name": "...", '
+            '"arguments": {...}}}</tool_call> with arguments as a JSON object; '
+            f"at most {max_tool_calls()} calls per reply.")
 
 
 def _build_tool_call(*, call_id: str, name: str, arguments: str) -> Any:
@@ -2336,8 +2395,14 @@ class AgyACPClient(ACPClient):
         self._base_acp_cwd = ""
         super().__init__(*args, **kwargs)
         self._hermes_cwd = self._base_acp_cwd
-        self._idle: _Continuation | None = None
+        # Parked sessions by session scope, least recently parked first (dict order is the LRU order).
+        self._parked: dict[str, _Continuation] = {}
         self._unoffered_models: set[str] = set()
+
+    @property
+    def _idle(self) -> _Continuation | None:
+        """The most recently parked session, or ``None`` (a lock-free view for logs and tests)."""
+        return next(reversed(list(self._parked.values())), None)
 
     @property
     def _acp_cwd(self) -> str:
@@ -2491,18 +2556,38 @@ class AgyACPClient(ACPClient):
         return bool(channel is not None and channel.proc.poll() is None and turn.ack_ok and turn.setup_ok
                     and not turn.timed_out and not self._turn_stopped(turn))
 
-    def _detach_idle(self) -> _Continuation | None:
-        with self._active_process_lock:
-            channel, self._idle = self._idle, None
-            timer = channel.timer if channel is not None else None
-            if channel is not None:
-                channel.timer = None
-            if timer is not None:
-                timer.cancel()
+    @staticmethod
+    def _stop_idle_timer(channel: _Continuation) -> threading.Timer | None:
+        """Cancel *channel*'s idle timer; the caller holds the lock and joins the result outside it."""
+        timer, channel.timer = channel.timer, None
         if timer is not None:
-            with contextlib.suppress(RuntimeError):
-                timer.join()
+            timer.cancel()
+        return timer
+
+    @staticmethod
+    def _join_timers(timers: list[threading.Timer | None]) -> None:
+        for timer in timers:
+            if timer is not None and timer is not threading.current_thread():
+                with contextlib.suppress(RuntimeError):
+                    timer.join()
+
+    def _take_parked(self, scope: str) -> _Continuation | None:
+        """Remove and return the session parked for *scope*; other scopes' sessions are untouched."""
+        if not scope:
+            return None
+        with self._active_process_lock:
+            channel = self._parked.pop(scope, None)
+            timer = self._stop_idle_timer(channel) if channel is not None else None
+        self._join_timers([timer])
         return channel
+
+    def _detach_all_parked(self) -> list[_Continuation]:
+        with self._active_process_lock:
+            channels = list(self._parked.values())
+            self._parked.clear()
+            timers = [self._stop_idle_timer(channel) for channel in channels]
+        self._join_timers(timers)
+        return channels
 
     def _continuation_tail(self, saved: _Continuation, messages: list[dict[str, Any]], turn: _Turn,
                            kwargs: dict[str, Any]) -> tuple[list[dict[str, Any]] | None, str]:
@@ -2561,21 +2646,34 @@ class AgyACPClient(ACPClient):
         return timer
 
     def _park_channel(self, turn: _Turn) -> bool:
+        """Park the turn's session under its scope, evicting the least recently parked session
+        when the pool is full. Each parked session has its own idle timer."""
         channel = turn.channel
         if channel is None:
             return False
+        scope = turn.scope
         parked = False
+        displaced: list[tuple[_Continuation, str]] = []
+        stopped_timers: list[threading.Timer | None] = []
         with self._active_process_lock:
-            can_park = (not turn.stopped and not self._cancelled and channel.proc.poll() is None
-                        and channel.proc in self._active_processes)
-            if can_park and self._idle is None:
+            can_park = bool(scope and not turn.stopped and not self._cancelled and channel.proc.poll() is None
+                            and channel.proc in self._active_processes)
+            if can_park:
+                replaced = self._parked.pop(scope, None)
+                if replaced is not None and replaced is not channel:
+                    stopped_timers.append(self._stop_idle_timer(replaced))
+                    displaced.append((replaced, "a newer round of the same conversation parked"))
+                while len(self._parked) >= _PARK_POOL_SIZE:
+                    evicted = self._parked.pop(next(iter(self._parked)))
+                    stopped_timers.append(self._stop_idle_timer(evicted))
+                    displaced.append((evicted, f"least recently used; the pool holds {_PARK_POOL_SIZE}"))
                 timer: threading.Timer
 
                 def expire_idle() -> None:
                     with self._active_process_lock:
-                        if self._idle is not channel or channel.timer is not timer:
+                        if self._parked.get(scope) is not channel or channel.timer is not timer:
                             return
-                        self._idle = None
+                        del self._parked[scope]
                         channel.timer = None
                     logger.info("%s closing the parked agy session (idle for %.0f s).", self.label, idle_seconds())
                     self._close_channel(channel)
@@ -2583,12 +2681,15 @@ class AgyACPClient(ACPClient):
                 timer = threading.Timer(idle_seconds(), expire_idle)
                 timer.daemon = True
                 channel.timer = timer
-                self._idle = channel
+                channel.scope = scope
+                self._parked[scope] = channel
                 turn.channel = None
                 parked = True
                 timer.start()
-            elif can_park:
-                logger.info("%s not parking the agy session (another session is already parked).", self.label)
+        self._join_timers(stopped_timers)
+        for old, why in displaced:
+            logger.info("%s closing a parked agy session (%s).", self.label, why)
+            self._close_channel(old)
         if not parked:
             turn.channel = None
             self._close_channel(channel, graceful=not self._turn_stopped(turn))
@@ -2606,28 +2707,26 @@ class AgyACPClient(ACPClient):
         with self._active_process_lock:
             self._cancelled = True
             procs = tuple(self._active_processes)
-            idle, self._idle = self._idle, None
-            timer = idle.timer if idle is not None else None
-            if idle is not None:
-                idle.timer = None
-            if timer is not None:
-                timer.cancel()
-        if idle is not None:
+            parked = list(self._parked.values())
+            self._parked.clear()
+            for channel in parked:
+                self._stop_idle_timer(channel)
+        for channel in parked:
             logger.info("%s closing the parked agy session (client cancelled).", self.label)
-        self._close_channel(idle, graceful=False)
-        idle_proc = idle.proc if idle is not None else None
+            self._close_channel(channel, graceful=False)
+        parked_procs = {id(channel.proc) for channel in parked}
         for proc in procs:
-            if proc is not idle_proc:
+            if id(proc) not in parked_procs:
                 self._terminate_process(proc)
 
     def close(self) -> None:
-        idle = self._detach_idle()
-        if idle is not None:
+        for channel in self._detach_all_parked():
             logger.info("%s closing the parked agy session (client closed).", self.label)
-        self._close_channel(idle)
+            self._close_channel(channel)
         super().close()
         # Catch any concurrent turn that parked before super().close() cleared active processes.
-        self._close_channel(self._detach_idle())
+        for channel in self._detach_all_parked():
+            self._close_channel(channel)
         with self._active_process_lock:
             self._cancelled = False
 
@@ -2836,11 +2935,12 @@ class AgyACPClient(ACPClient):
                     lead = "Continue the same Hermes conversation with this new user message."
                 if channel is not None and channel.notice:
                     lead, channel.notice = f"{channel.notice} {lead}", ""
-                # Reuse requires the same tool set (it is in the digest); static tool/clarify rules
-                # are already in turn 1, so only the new turn nonce needs to travel each round.
+                # Reuse requires the same tool set (it is in the digest); the full tool/clarify rules
+                # are already in turn 1, so each round repeats only a compact form of the call
+                # format next to the new turn nonce.
                 if turn.tools:
                     header = (
-                        f'{lead} Use the same Hermes tools and rules from earlier, with this new turn nonce: '
+                        f'{lead} {_reused_tool_rules()} Use this new turn nonce: '
                         f'every tool call in this reply must include "{_NONCE_KEY}": "{turn.nonce}" '
                         "inside its function arguments JSON object (calls without it are discarded)."
                     )
@@ -3000,13 +3100,18 @@ class AgyACPClient(ACPClient):
         digest_model = kwargs.get("model")
         digest_tools = kwargs.get("tools")
         digest_choice = kwargs.get("tool_choice")
-        saved = self._detach_idle()
+        # Only this scope's parked session is consulted. A scopeless request (titles, summaries)
+        # runs one-shot and never closes or evicts another conversation's parked session.
+        saved = self._take_parked(turn.scope)
         wire_source = full_messages
         if saved is None:
             if turn.scope and reuse_enabled() and any(isinstance(item, dict) and item.get("role") == "assistant"
                                                       for item in full_messages):
-                logger.info("%s reuse miss (no parked session); sending the full transcript (%d messages) "
-                            "to a fresh session.", self.label, len(full_messages))
+                others = len(self._parked)
+                miss = ("no parked session" if not others else
+                        f"no parked session for this conversation; {others} other conversation(s) parked")
+                logger.info("%s reuse miss (%s); sending the full transcript (%d messages) "
+                            "to a fresh session.", self.label, miss, len(full_messages))
         else:
             tail, miss = self._continuation_tail(saved, full_messages, turn, kwargs)
             if tail is None:
@@ -3101,6 +3206,7 @@ class AgyACPClient(ACPClient):
                 session_nonces = tuple(n for n in (turn.nonce, *stale) if n) if turn.nonce else ()
                 silent = 0  # discarded markup with no nonce of this session: possibly quoted
                 call_marks = 0
+                request_text: str | None = None  # built only when a call lacks the turn nonce
                 for call in calls:
                     raw_arguments = str(getattr(getattr(call, "function", None), "arguments", "") or "")
                     marks = _nonce_marks(raw_arguments, session_nonces)
@@ -3109,7 +3215,14 @@ class AgyACPClient(ACPClient):
                     if reason is None:
                         valid.append(call)
                     else:
-                        if reason in _DISCARD_REASONS and marks:
+                        authored = bool(marks)
+                        if not authored and reason == "missing_or_mismatched_nonce":
+                            # Arguments found nowhere in what this request showed agy cannot have
+                            # been copied from it: the model wrote the call and only forgot the nonce.
+                            if request_text is None:
+                                request_text = _request_text(full_messages)
+                            authored = not _quoted_in(raw_arguments, request_text)
+                        if reason in _DISCARD_REASONS and authored:
                             rejections[reason] = rejections.get(reason, 0) + 1
                         else:
                             silent += 1
