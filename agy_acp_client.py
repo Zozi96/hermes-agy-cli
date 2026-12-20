@@ -11,6 +11,12 @@ Verified against agy 1.5.31 (Windows and Linux builds share the ACP surface):
   accepted and mapped onto ``model`` + ``thought_level``.
 - ``session/prompt`` returns ``{"stopReason", "usage": {inputTokens, outputTokens,
   cachedReadTokens, cachedWriteTokens, thoughtTokens, totalTokens}}``.
+- ``session/load`` resumes a session in a NEW process (``initialize`` advertises
+  ``loadSession``): agy persists the conversation on disk, so it survives the child's
+  death — even a graceful ``session/close`` — and an unknown id fails cleanly with
+  -32002. The loaded session returns the full ``session/new`` shape but at agy's
+  DEFAULT model/thought_level/mode (parked config is not restored), and the load does
+  not check the cwd: both are re-established by this client (setup re-run, digest check).
 
 The base :class:`agent.acp_client.ACPClient` (Hermes' public base for ``external_process``
 providers) owns the session lifecycle, the fs bridge and the ``<tool_call>`` text bridge. This
@@ -53,6 +59,17 @@ from typing import Any, Callable
 from urllib.parse import urlparse
 
 from agent.acp_client import ACPClient
+
+try:
+    from agent.acp_client import _INITIALIZE_PARAMS as _BASE_INITIALIZE_PARAMS
+    from agent.acp_client import _send_line as _base_send_line
+except ImportError:  # an older Hermes without those helpers: same wire shapes, kept locally
+    _BASE_INITIALIZE_PARAMS = {
+        "protocolVersion": 1,
+        "clientCapabilities": {"fs": {"readTextFile": True, "writeTextFile": True}},
+        "clientInfo": {"name": "hermes-agent", "title": "Hermes Agent", "version": "0.0.0"},
+    }
+    _base_send_line = None  # type: ignore[assignment]
 
 from ._agy_envelope import (
     _ENV_NONE,
@@ -302,6 +319,10 @@ class _Turn:
     stopped: bool = False
     nonce: str = ""
     scope: str = ""
+    # Set when the turn's channel was adopted from a previous process's parked record: the
+    # loaded session runs at agy's defaults, so _run_prompt re-applies model/effort/mode
+    # setup to it even though the transcript continues (the reuse prompt shape still applies).
+    adopted: bool = False
     channel: _Continuation | None = None
     reusable: bool = False
     timed_out: bool = False
@@ -1083,6 +1104,77 @@ def _hermes_cache_root() -> Path:
         home = ""
     base = Path(home) if home else Path(_real_home()) / ".hermes"
     return base / "cache" / "agy-cli"
+
+
+# ── cross-process parked-session records ─────────────────────────────────────
+# A parked session lives in its agy child process, which dies with the Hermes process that
+# spawned it — but agy itself persists the conversation on disk and advertises ACP
+# ``session/load`` (verified live against agy 1.5.21: loadSession=true, the conversation
+# survives SIGKILL of the child and even a graceful session/close, and an unknown id is a
+# clean -32002 error). So parking also writes a small record per session scope under the
+# cache root: a later Hermes process whose transcript still matches the record's digest can
+# claim it, ``session/load`` the conversation and send only the delta, exactly like an
+# in-process reuse hit. The record is a cache, never a requirement: every failure along the
+# way falls back to the fresh-session path.
+_PARKED_RECORD_VERSION = 1
+
+
+def _parked_records_dir() -> Path:
+    return _hermes_cache_root() / "parked-sessions"
+
+
+def _parked_record_path(scope: str) -> Path:
+    return _parked_records_dir() / (hashlib.sha256(scope.encode("utf-8")).hexdigest() + ".json")
+
+
+def _pid_alive(pid: int) -> bool:
+    """Whether *pid* names a live process; any doubt answers True (never adopt under a
+    process that might still own the session in memory)."""
+    if pid <= 0:
+        return False
+    if IS_WINDOWS:
+        try:
+            import ctypes
+
+            handle = ctypes.windll.kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+            if not handle:
+                return False
+            try:
+                code = ctypes.c_ulong()
+                if not ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                    return True
+                return code.value == 259  # STILL_ACTIVE
+            finally:
+                ctypes.windll.kernel32.CloseHandle(handle)
+        except Exception:
+            return True
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return True
+    try:  # a zombie waiting for its reaper is already dead
+        return "\nState:\tZ" not in Path(f"/proc/{pid}/status").read_text(encoding="utf-8")
+    except OSError:
+        return True
+
+
+def _delete_parked_record(scope: str) -> None:
+    if not scope:
+        return
+    with contextlib.suppress(OSError):
+        _parked_record_path(scope).unlink(missing_ok=True)
+
+
+def _read_parked_record(path: Path) -> dict[str, Any] | None:
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return record if isinstance(record, dict) else None
 
 
 def _has_symlink_component(path: Path, stop_at: Path) -> bool:
@@ -1900,9 +1992,16 @@ class AgyACPClient(ACPClient):
         return "transcript changed"
 
     @staticmethod
-    def _close_channel(channel: _Continuation | None, *, graceful: bool = True) -> None:
+    def _close_channel(channel: _Continuation | None, *, graceful: bool = True,
+                       keep_record: bool = False) -> None:
         if channel is None:
             return
+        # keep_record is the client-shutdown path: the parked record (written at park time)
+        # and agy's on-disk conversation both stay, so the next Hermes process can adopt the
+        # session with session/load. The session/close above is harmless to that (verified
+        # live: a closed session still loads); the local discard is what would destroy it.
+        keep = bool(keep_record and channel.scope
+                    and _parked_record_path(channel.scope).is_file())
         try:
             if graceful:
                 with contextlib.suppress(Exception):
@@ -1912,7 +2011,9 @@ class AgyACPClient(ACPClient):
                 with contextlib.suppress(Exception):
                     channel.stack.close()
             finally:
-                _discard_conversation(channel.app_data_dir, channel.session_id)
+                if not keep:
+                    _delete_parked_record(channel.scope)
+                    _discard_conversation(channel.app_data_dir, channel.session_id)
 
     def _close_turn_channel(self, turn: _Turn, *, graceful: bool = False) -> None:
         with self._active_process_lock:
@@ -1952,6 +2053,10 @@ class AgyACPClient(ACPClient):
             channel = self._parked.pop(scope, None)
             timer = self._stop_idle_timer(channel) if channel is not None else None
         self._join_timers([timer])
+        if channel is not None:
+            # Back in use in this process: the cross-process record must not offer the
+            # session to anyone else meanwhile. Parking again rewrites it.
+            _delete_parked_record(scope)
         return channel
 
     def _detach_all_parked(self) -> list[_Continuation]:
@@ -1971,7 +2076,9 @@ class AgyACPClient(ACPClient):
             return None, "reuse is disabled"
         if not saved.digest:
             return None, "the parked session has no digest"
-        if saved.proc.poll() is not None:
+        # A channel rebuilt from a cross-process record has no process yet: it is only a
+        # digest claim, verified by this same check before anything is spawned for it.
+        if saved.proc is not None and saved.proc.poll() is not None:
             return None, "the parked agy child exited"
         if saved.context_hashes and saved.context_hashes.get("scope") != _short_hash(turn.scope):
             return None, "the parked session belongs to another conversation"
@@ -2072,52 +2179,195 @@ class AgyACPClient(ACPClient):
         if not parked:
             turn.channel = None
             self._close_channel(channel, graceful=not self._turn_stopped(turn))
+        elif reuse_enabled():
+            # Offer the session to a future Hermes process (see _adopt_parked). A failed
+            # record write only loses that chance; parking itself already succeeded.
+            self._write_parked_record(channel)
         return parked
 
-    def cancel(self) -> None:
-        """Latch cancelled and kill the turn's processes.
+    # ── cross-process parking ────────────────────────────────────────────────
 
-        Verified against Hermes main (agent/client_lifecycle.py): the only caller of a
-        provider client's ``cancel()`` is the cross-thread abort path, which poisons the
-        request slot so the pool never reuses that client — a permanent latch matches that
-        lifecycle. ``close()`` still clears it, so a client Hermes closes and unexpectedly
-        reuses starts fresh instead of failing every later request as "cancelled".
-        """
-        with self._active_process_lock:
-            self._cancelled = True
-            procs = tuple(self._active_processes)
-            parked = list(self._parked.values())
-            self._parked.clear()
-            for channel in parked:
-                self._stop_idle_timer(channel)
-        for channel in parked:
-            logger.info("%s closing the parked agy session (client cancelled).", self.label)
-            self._close_channel(channel, graceful=False)
-        parked_procs = {id(channel.proc) for channel in parked}
-        for proc in procs:
-            if id(proc) not in parked_procs:
-                self._terminate_process(proc)
+    def _spawn_key(self) -> str:
+        """Identity of the agy universe a session lives in: the command, its (sanitized)
+        arguments and the isolation switch. A parked record is only offered to a process
+        whose spawn key matches — a session created under another ``--gemini-dir`` or with
+        isolation off does not exist in this process's universe."""
+        args, _stripped = sanitize_acp_args(self._acp_args)
+        return _short_hash([str(self._acp_command or ""), list(args), isolation_enabled()])
 
-    def close(self) -> None:
-        for channel in self._detach_all_parked():
-            logger.info("%s closing the parked agy session (client closed).", self.label)
-            self._close_channel(channel)
-        super().close()
-        # Catch any concurrent turn that parked before super().close() cleared active processes.
-        for channel in self._detach_all_parked():
-            self._close_channel(channel)
-        with self._active_process_lock:
-            self._cancelled = False
+    def _write_parked_record(self, channel: _Continuation) -> None:
+        if not channel.scope or not channel.session_id or not channel.digest:
+            return
+        record = {
+            "version": _PARKED_RECORD_VERSION,
+            "scope": channel.scope,
+            "session_id": channel.session_id,
+            "spawn_key": self._spawn_key(),
+            "pid": os.getpid(),
+            "parked_at": time.time(),
+            "count": channel.count,
+            "digest": channel.digest.hex(),
+            "message_hashes": list(channel.message_hashes),
+            "context_hashes": dict(channel.context_hashes),
+            "call_ids": list(channel.call_ids),
+            "nonces": sorted(channel.nonces),
+            "notice": channel.notice,
+            "thought_levels": list(channel.thought_levels),
+            "thought_level": channel.thought_level,
+            "app_data_dir": str(channel.app_data_dir) if channel.app_data_dir is not None else None,
+        }
+        path = _parked_record_path(channel.scope)
+        try:
+            _ensure_private_dir(path.parent, _hermes_cache_root())
+            tmp = path.with_name(f".tmp-{os.getpid()}-{secrets.token_hex(4)}")
+            tmp.write_text(json.dumps(record), encoding="utf-8")
+            if not IS_WINDOWS:
+                with contextlib.suppress(OSError):
+                    os.chmod(tmp, 0o600)
+            os.replace(tmp, path)
+        except (OSError, ValueError) as exc:
+            logger.debug("%s could not write the cross-process parked record: %s", self.label, exc)
+        self._sweep_parked_records()
 
-    def _enter_session(
-        self, stack: contextlib.ExitStack, timeout_seconds: float, *,
-        allow_file_requests: bool = False, turn: _Turn | None = None,
-    ) -> tuple[dict[str, Any], Any]:
+    def _sweep_parked_records(self) -> None:
+        """Drop records whose TTL ran out under a dead writer, discarding their conversations
+        the way an in-process idle expiry would. Live or unexpired records are untouched."""
+        try:
+            paths = list(_parked_records_dir().glob("*.json"))
+        except OSError:
+            return
+        now = time.time()
+        for path in paths:
+            record = _read_parked_record(path)
+            if record is None:
+                continue
+            try:
+                expired = now - float(record.get("parked_at") or 0) > idle_seconds()
+                writer = int(record.get("pid") or 0)
+            except (TypeError, ValueError):
+                continue
+            if not expired or _pid_alive(writer):
+                continue
+            with contextlib.suppress(OSError):
+                path.unlink(missing_ok=True)
+            app_dir = record.get("app_data_dir")
+            _discard_conversation(
+                Path(app_dir) if isinstance(app_dir, str) and app_dir else None,
+                str(record.get("session_id") or ""))
+
+    def _adopt_parked(self, turn: _Turn, full_messages: list[dict[str, Any]],
+                      kwargs: dict[str, Any]) -> tuple[_Continuation, list[dict[str, Any]]] | None:
+        """Claim a previous process's parked record for *turn*'s scope and resume its session.
+
+        Returns ``(channel, tail)`` exactly like an in-process reuse hit, or ``None`` —
+        the turn untouched — whenever the record, the transcript or the resumed session
+        does not check out. Adoption never fails the turn: the caller falls back to a
+        fresh session and the full transcript."""
+        scope = turn.scope
+        path = _parked_record_path(scope)
+        claimed = path.with_name(f"{path.name}.claim-{os.getpid()}-{secrets.token_hex(4)}")
+        try:
+            os.replace(path, claimed)
+        except OSError:
+            return None
+        started = time.perf_counter()
+        try:
+            record = _read_parked_record(claimed)
+            if record is None:
+                return None  # corrupt: unusable for anyone, and the claim already removed it
+            app_dir_raw = record.get("app_data_dir")
+            record_app_dir = Path(app_dir_raw) if isinstance(app_dir_raw, str) and app_dir_raw else None
+            session_id = str(record.get("session_id") or "").strip()
+
+            def restore() -> None:
+                # Not ours to consume (another configuration or version, or the writer is
+                # still alive and holds the session in memory): put the record back.
+                with contextlib.suppress(OSError):
+                    if not path.exists():
+                        os.replace(claimed, path)
+
+            if (record.get("version") != _PARKED_RECORD_VERSION or record.get("scope") != scope
+                    or record.get("spawn_key") != self._spawn_key() or not session_id):
+                restore()
+                return None
+            writer = record.get("pid")
+            if isinstance(writer, int) and _pid_alive(writer):
+                restore()
+                return None
+            try:
+                parked_at = float(record.get("parked_at") or 0)
+                count = int(record.get("count") or 0)
+                digest = bytes.fromhex(str(record.get("digest") or ""))
+                message_hashes = tuple(str(item) for item in record.get("message_hashes") or ())
+                context_hashes = {str(key): str(value)
+                                   for key, value in (record.get("context_hashes") or {}).items()}
+                call_ids = tuple(str(item) for item in record.get("call_ids") or ())
+                nonces = frozenset(str(item) for item in record.get("nonces") or ())
+                thought_levels = tuple(str(item) for item in record.get("thought_levels") or ())
+                thought_level = str(record.get("thought_level") or "")
+            except (TypeError, ValueError):
+                return None
+            if time.time() - parked_at > idle_seconds():
+                logger.info("%s the agy session a previous process parked for this conversation "
+                            "expired %.0f s ago; discarding it.",
+                            self.label, time.time() - parked_at)
+                _discard_conversation(record_app_dir, session_id)
+                return None
+            if not digest or count <= 0 or len(message_hashes) != count:
+                return None
+            detached = _Continuation(
+                stack=contextlib.ExitStack(), session={}, request=None,
+                proc=None,  # type: ignore[arg-type]  # a digest claim only; loaded below on a match
+                session_id=session_id, app_data_dir=record_app_dir, count=count, digest=digest,
+                call_ids=call_ids, message_hashes=message_hashes, context_hashes=context_hashes,
+                notice=str(record.get("notice") or ""), nonces=nonces, scope=scope,
+                thought_levels=thought_levels, thought_level=thought_level)
+            tail, miss = self._continuation_tail(detached, full_messages, turn, kwargs)
+            if tail is None:
+                logger.info("%s the agy session a previous process parked cannot continue (%s); "
+                            "discarding it.", self.label, miss)
+                _discard_conversation(record_app_dir, session_id)
+                return None
+            budget = _timeout_seconds(kwargs.get("timeout"))
+            stack = contextlib.ExitStack()
+            token = _TURN.set(turn)
+            try:
+                session, request = self._enter_loaded_session(
+                    stack, budget if budget is not None else 120.0, session_id=session_id, turn=turn)
+            except Exception as exc:
+                logger.info("%s could not resume the parked agy session (%s); starting fresh.",
+                            self.label, exc)
+                stack.close()
+                _discard_conversation(record_app_dir, session_id)
+                return None
+            finally:
+                _TURN.reset(token)
+            channel = _Continuation(
+                stack=stack, session=session, request=request, proc=turn.proc,
+                session_id=session_id, app_data_dir=turn.managed_app_data_dir, count=count,
+                digest=digest, call_ids=call_ids, message_hashes=message_hashes,
+                context_hashes=context_hashes, notice=detached.notice, nonces=nonces, scope=scope,
+                thought_levels=thought_levels, thought_level=thought_level)
+            turn.adopted = True
+            if timing_enabled():
+                logger.info("%s timing adopt=%.3fs (session/load)", self.label,
+                            time.perf_counter() - started)
+            logger.info("%s resumed the agy session a previous process parked for this conversation.",
+                        self.label)
+            return channel, tail
+        finally:
+            with contextlib.suppress(OSError):
+                claimed.unlink(missing_ok=True)
+
+    def _enter_with_flag_retry(self, stack: contextlib.ExitStack, timeout_seconds: float, *,
+                               turn: _Turn | None, make_context: Any) -> tuple[dict[str, Any], Any]:
+        """Enter an ACP session context, retrying without the one injected flag agy named as
+        unsupported — only that flag, only when Hermes injected it and it is droppable."""
         started = time.monotonic()
         remaining = timeout_seconds
         while True:
             try:
-                return stack.enter_context(self._session(remaining, allow_file_requests=allow_file_requests))
+                return stack.enter_context(make_context(remaining))
             except RuntimeError as exc:
                 if self._cancelled or (turn is not None and turn.stopped):
                     raise
@@ -2146,6 +2396,138 @@ class AgyACPClient(ACPClient):
                 turn.omitted_flags = turn.omitted_flags | {flag}
                 turn.injected_flags = ()
                 turn.proc = None
+
+    def _enter_loaded_session(self, stack: contextlib.ExitStack, timeout_seconds: float, *,
+                              session_id: str, turn: _Turn | None = None) -> tuple[dict[str, Any], Any]:
+        """``_enter_session`` for a parked session: ``session/load`` instead of ``session/new``."""
+        return self._enter_with_flag_retry(
+            stack, timeout_seconds, turn=turn,
+            make_context=lambda remaining: self._loaded_session(session_id, remaining))
+
+    @contextlib.contextmanager
+    def _loaded_session(self, session_id: str, timeout_seconds: float, *,
+                        allow_file_requests: bool = False) -> Any:
+        """Start one ACP process and resume *session_id* on it (the base ``_session`` shape,
+        with ``session/load`` for ``session/new``). The load itself is bounded by
+        *timeout_seconds*; once it lands, the deadline opens up and the caller's per-round
+        timer governs prompts, exactly like a base session entered for parking."""
+        proc = self._spawn()
+        stdin = proc.stdin  # _spawn refuses a process without pipes
+        inbox: queue.Queue[dict[str, Any]] = queue.Queue()
+        stderr_tail: list[str] = []
+
+        def _decode(line: str) -> dict[str, Any]:
+            try:
+                return json.loads(line)
+            except Exception:
+                return {"raw": line.rstrip("\n")}
+
+        def _pump(stream: Any, sink: Any) -> None:
+            for line in stream or ():
+                sink(line)
+
+        stdout_pump = threading.Thread(
+            target=_pump, args=(proc.stdout, lambda line: inbox.put(_decode(line))), daemon=True)
+        stdout_pump.start()
+        stderr_pump = threading.Thread(
+            target=_pump, args=(proc.stderr, lambda line: stderr_tail.append(line.rstrip("\n"))),
+            daemon=True)
+        stderr_pump.start()
+        request_ids = iter(range(1, 1 << 62))
+        deadline = [time.monotonic() + timeout_seconds]
+
+        def _request(method: str, params: dict[str, Any], *, text_parts: list[str] | None = None,
+                     reasoning_parts: list[str] | None = None) -> Any:
+            request_id = next(request_ids)
+            message = {"jsonrpc": "2.0", "id": request_id, "method": method, "params": params}
+            if _base_send_line is not None:
+                _base_send_line(proc, stdin, message)
+            else:
+                stdin.write(json.dumps(message) + "\n")
+                stdin.flush()
+            exit_deadline = None
+            while time.monotonic() < min(deadline[0], exit_deadline or deadline[0]):
+                if exit_deadline is None and proc.poll() is not None:
+                    exit_deadline = time.monotonic() + 1.0
+                try:
+                    msg = inbox.get(timeout=0.1)
+                except queue.Empty:
+                    if exit_deadline is not None and not stdout_pump.is_alive() and inbox.empty():
+                        break
+                    continue
+                if self._handle_server_message(
+                    msg, process=proc, cwd=self._acp_cwd, text_parts=text_parts,
+                    reasoning_parts=reasoning_parts, allow_file_requests=allow_file_requests,
+                ) or msg.get("id") != request_id:
+                    continue
+                if "error" in msg:
+                    raise RuntimeError(self._request_error(method, msg.get("error") or {}))
+                return msg.get("result")
+            if proc.poll() is not None:
+                stderr_pump.join(timeout=1.0)
+                stderr_text = "\n".join(stderr_tail[-40:]).strip()
+                if (vendor_error := self.early_exit_error(stderr_text)) is not None:
+                    raise RuntimeError(vendor_error)
+                raise RuntimeError(f"{self.label} process exited early: {stderr_text or f'exit code {proc.returncode}'}")
+            raise TimeoutError(f"Timed out waiting for {self.label} response to {method}.")
+
+        try:
+            init = _request("initialize", _BASE_INITIALIZE_PARAMS) or {}
+            capabilities = init.get("agentCapabilities") if isinstance(init, dict) else None
+            if isinstance(capabilities, dict) and capabilities.get("loadSession") is False:
+                raise RuntimeError(f"{self.label} does not advertise ACP session/load.")
+            session = _request("session/load", {"sessionId": session_id, "cwd": self._acp_cwd,
+                                                "mcpServers": []}) or {}
+            if str(session.get("sessionId") or "").strip() != session_id:
+                raise RuntimeError(f"{self.label} did not resume session {session_id}.")
+            deadline[0] = math.inf
+            yield session, _request
+        finally:
+            self._release_process(proc)
+
+    def cancel(self) -> None:
+        """Latch cancelled and kill the turn's processes.
+
+        Verified against Hermes main (agent/client_lifecycle.py): the only caller of a
+        provider client's ``cancel()`` is the cross-thread abort path, which poisons the
+        request slot so the pool never reuses that client — a permanent latch matches that
+        lifecycle. ``close()`` still clears it, so a client Hermes closes and unexpectedly
+        reuses starts fresh instead of failing every later request as "cancelled".
+        """
+        with self._active_process_lock:
+            self._cancelled = True
+            procs = tuple(self._active_processes)
+            parked = list(self._parked.values())
+            self._parked.clear()
+            for channel in parked:
+                self._stop_idle_timer(channel)
+        for channel in parked:
+            logger.info("%s closing the parked agy session (client cancelled).", self.label)
+            self._close_channel(channel, graceful=False)
+        parked_procs = {id(channel.proc) for channel in parked}
+        for proc in procs:
+            if id(proc) not in parked_procs:
+                self._terminate_process(proc)
+
+    def close(self) -> None:
+        for channel in self._detach_all_parked():
+            logger.info("%s closing the parked agy session (client closed).", self.label)
+            self._close_channel(channel, keep_record=True)
+        super().close()
+        # Catch any concurrent turn that parked before super().close() cleared active processes.
+        for channel in self._detach_all_parked():
+            self._close_channel(channel, keep_record=True)
+        with self._active_process_lock:
+            self._cancelled = False
+
+    def _enter_session(
+        self, stack: contextlib.ExitStack, timeout_seconds: float, *,
+        allow_file_requests: bool = False, turn: _Turn | None = None,
+    ) -> tuple[dict[str, Any], Any]:
+        return self._enter_with_flag_retry(
+            stack, timeout_seconds, turn=turn,
+            make_context=lambda remaining: self._session(
+                remaining, allow_file_requests=allow_file_requests))
 
     def list_model_entries(self, *, timeout_seconds: float = 30.0) -> list[dict[str, str]]:
         """``[{id, label, note}]`` from the account's ``session/new`` model option, or from the
@@ -2265,7 +2647,10 @@ class AgyACPClient(ACPClient):
 
             if self._turn_stopped(turn):
                 raise RuntimeError("Antigravity ACP request was cancelled.")
-            if not reusing:
+            # An adopted session was loaded with agy's default model/effort/mode (session/load
+            # does not restore the parked session's config), so it takes the fresh-session
+            # setup below even though its transcript continues like a reuse hit.
+            if not reusing or turn.adopted:
                 selection, suffix_effort, chosen = model_selection(session, model)
                 if selection is not None:
                     try:
@@ -2291,7 +2676,7 @@ class AgyACPClient(ACPClient):
                 # The level the final answer runs at: the session default unless set below. A split
                 # prompt's ACK parts drop to low and come back to exactly this level.
                 thought_level = str((level_option or {}).get("currentValue") or "")
-                if effort and effort in levels:
+                if effort and effort in levels and effort != thought_level:
                     try:
                         request("session/set_config_option",
                                 {"sessionId": session_id, "configId": "thought_level", "value": effort})
@@ -2302,13 +2687,14 @@ class AgyACPClient(ACPClient):
                         thought_level = ""  # the session's level is unknown: leave it alone
                 # Neither case below is a setup failure: a model without that level runs at its own
                 # default in every fresh session too, so a parked session stays equivalent and may be
-                # reused. Only a failed RPC leaves the state unknown.
+                # reused. Only a failed RPC leaves the state unknown. (A session already at the
+                # requested level needs no round-trip at all and lands in none of the branches.)
                 elif effort and not levels:
                     # A fixed reasoning budget (the Orchestrator models offer no thought_level at all):
                     # expected for every effort Hermes sends, so not worth a warning.
                     logger.debug("%s model %r has a fixed reasoning budget; ignoring effort %r.",
                                  self.label, chosen or model, effort)
-                elif effort:
+                elif effort and effort not in levels:
                     logger.warning("%s does not offer thought_level %r; using the session default.", self.label, effort)
                 # Pin the session mode to "default" (ask-before-edits), fail-closed: the mode is the
                 # only mechanical brake on agy's native tools — in "accept-edits" they edit without
@@ -2317,6 +2703,7 @@ class AgyACPClient(ACPClient):
                 self._pin_default_mode(session, session_id, request)
                 if turn.channel is not None:
                     turn.channel.thought_levels, turn.channel.thought_level = thought_levels, thought_level
+                turn.adopted = False
             elif channel is not None:
                 thought_levels, thought_level = channel.thought_levels, channel.thought_level
             else:  # pragma: no cover - reusing implies a channel (checked above)
@@ -2539,7 +2926,34 @@ class AgyACPClient(ACPClient):
         # runs one-shot and never closes or evicts another conversation's parked session.
         saved = self._take_parked(turn.scope)
         wire_source = full_messages
-        if saved is None:
+        tail: list[dict[str, Any]] | None = None
+        miss_logged = False
+        if saved is not None:
+            tail, miss = self._continuation_tail(saved, full_messages, turn, kwargs)
+            if tail is None:
+                logger.info("%s reuse miss (%s); sending the full transcript (%d messages) to a fresh session.",
+                            self.label, miss, len(full_messages))
+                miss_logged = True
+                self._close_channel(saved)
+                saved = None
+        if saved is None and turn.scope and reuse_enabled():
+            # No live session in this process: a previous process may have parked one for
+            # this conversation (record + session/load). Any failure inside is a miss.
+            adopted = self._adopt_parked(turn, full_messages, kwargs)
+            if adopted is not None:
+                saved, tail = adopted
+        if saved is not None and tail is not None:
+            with self._active_process_lock:
+                stopped = turn.stopped or self._cancelled
+                if not stopped:
+                    turn.channel = saved
+                    turn.proc = saved.proc
+                    turn.managed_app_data_dir = saved.app_data_dir
+            if stopped:
+                self._close_channel(saved)
+                raise RuntimeError("Antigravity ACP request was cancelled.")
+            wire_source = tail
+        elif saved is None and not miss_logged:
             if turn.scope and reuse_enabled() and any(isinstance(item, dict) and item.get("role") == "assistant"
                                                       for item in full_messages):
                 others = len(self._parked)
@@ -2547,23 +2961,6 @@ class AgyACPClient(ACPClient):
                         f"no parked session for this conversation; {others} other conversation(s) parked")
                 logger.info("%s reuse miss (%s); sending the full transcript (%d messages) "
                             "to a fresh session.", self.label, miss, len(full_messages))
-        else:
-            tail, miss = self._continuation_tail(saved, full_messages, turn, kwargs)
-            if tail is None:
-                logger.info("%s reuse miss (%s); sending the full transcript (%d messages) to a fresh session.",
-                            self.label, miss, len(full_messages))
-                self._close_channel(saved)
-            else:
-                with self._active_process_lock:
-                    stopped = turn.stopped or self._cancelled
-                    if not stopped:
-                        turn.channel = saved
-                        turn.proc = saved.proc
-                        turn.managed_app_data_dir = saved.app_data_dir
-                if stopped:
-                    self._close_channel(saved)
-                    raise RuntimeError("Antigravity ACP request was cancelled.")
-                wire_source = tail
         raw_timeout = kwargs.get("timeout")
         timeout_budget = _timeout_seconds(raw_timeout)
         extract_started = time.monotonic()

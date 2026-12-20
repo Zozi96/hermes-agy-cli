@@ -3695,5 +3695,173 @@ class IsolationHygieneAndIntegration(unittest.TestCase):
         self.assertFalse(m.AgyACPClient._valid_tool_call(non_ascii_call, frozenset({"skills_list"}), "deadbeef"))
 
 
+class CrossProcessParking(unittest.TestCase):
+    """A parked session offered to a LATER client (a new Hermes process) via its on-disk
+    record + ACP session/load. The cache root is redirected to the test dir and the fake
+    agy keeps its sessions in a shared on-disk store, like the real CLI does."""
+
+    def setUp(self):
+        self.tmp = self.enterContext(tempfile.TemporaryDirectory(ignore_cleanup_errors=True))
+        self.cache_root = Path(self.tmp) / "cache-root"
+        self.store = Path(self.tmp) / "sessions.json"
+        self.log = Path(self.tmp) / "prompts.jsonl"
+        keys = ("FAKE_AGY_SESSION_STORE", "FAKE_AGY_PROMPT_LOG", "FAKE_AGY_LOAD_FAIL",
+                "HERMES_AGY_ACP_REUSE", "HERMES_AGY_ACP_IDLE_SECONDS", "OPENAI_API_KEY")
+        self._env = {k: os.environ.get(k) for k in keys}
+        os.environ["OPENAI_API_KEY"] = "sk-test-not-real"
+        os.environ["FAKE_AGY_SESSION_STORE"] = str(self.store)
+        os.environ["FAKE_AGY_PROMPT_LOG"] = str(self.log)
+        for key in ("FAKE_AGY_LOAD_FAIL", "HERMES_AGY_ACP_REUSE", "HERMES_AGY_ACP_IDLE_SECONDS"):
+            os.environ.pop(key, None)
+        self.enterContext(mock.patch.object(m, "_hermes_cache_root", lambda: self.cache_root))
+
+    def tearDown(self):
+        for key, value in self._env.items():
+            os.environ.pop(key, None) if value is None else os.environ.__setitem__(key, value)
+
+    @staticmethod
+    def _tools():
+        return [{"type": "function", "function": {"name": "skills_list", "description": "x"}}]
+
+    @staticmethod
+    def _assistant_row(completion):
+        message = completion.choices[0].message
+        return {"role": "assistant", "content": message.content or "", "tool_calls": [
+            {"id": call.id, "type": "function",
+             "function": {"name": call.function.name, "arguments": call.function.arguments}}
+            for call in message.tool_calls]}
+
+    def _client(self):
+        return m.AgyACPClient(command=sys.executable, args=[FAKE], acp_cwd=self.tmp)
+
+    def _first_round(self, client, scope="xproc"):
+        user = {"role": "user", "content": "CALL_TOOL xproc-user"}
+        kwargs = {"model": "gemini-4-neon", "tools": self._tools(), "timeout": 60,
+                  "agy_session_scope": scope}
+        first = client.chat.completions.create(messages=[user], **kwargs)
+        self.assertTrue(first.choices[0].message.tool_calls)
+        tool = {"role": "tool", "tool_call_id": first.choices[0].message.tool_calls[0].id,
+                "content": "xproc-result"}
+        return [user, self._assistant_row(first), tool], kwargs
+
+    def _prompts(self):
+        return [json.loads(line) for line in self.log.read_text(encoding="utf-8").splitlines()]
+
+    def _record_path(self, scope="xproc"):
+        return m._parked_record_path(scope)
+
+    def test_second_process_adopts_the_parked_session_and_sends_only_the_delta(self):
+        first_client = self._client()
+        messages, kwargs = self._first_round(first_client)
+        first_client.close()
+        self.assertTrue(self._record_path().is_file(), "close() must leave the parked record")
+
+        second_client = self._client()
+        try:
+            with mock.patch.object(m, "_pid_alive", return_value=False):
+                completion = second_client.chat.completions.create(messages=messages, **kwargs)
+        finally:
+            second_client.close()
+        self.assertTrue(completion.choices[0].message.content.startswith("STATE "))
+        prompts = self._prompts()
+        self.assertEqual(len(prompts), 2)
+        # The resumed session got the continuation header + delta, not the full transcript.
+        self.assertIn("Continue the same Hermes", prompts[1])
+        self.assertIn("xproc-result", prompts[1])
+        self.assertNotIn("Available tools (OpenAI function schema)", prompts[1])
+        self.assertNotIn("xproc-user", prompts[1])
+
+    def test_no_adoption_while_the_parking_process_is_alive(self):
+        first_client = self._client()
+        messages, kwargs = self._first_round(first_client)
+        first_client.close()
+        self.assertTrue(self._record_path().is_file())
+
+        second_client = self._client()
+        try:
+            # The record's pid is this very test process: alive, so the session stays
+            # exclusively its owner's and the second client pays a full fresh session.
+            completion = second_client.chat.completions.create(messages=messages, **kwargs)
+        finally:
+            second_client.close()
+        self.assertEqual(completion.choices[0].finish_reason, "tool_calls")
+        prompts = self._prompts()
+        self.assertEqual(len(prompts), 2)
+        self.assertIn("xproc-user", prompts[1])
+        self.assertIn("Available tools (OpenAI function schema)", prompts[1])
+        # And the record is still there for the owner's own later process.
+        self.assertTrue(self._record_path().is_file())
+
+    def test_scope_mismatch_never_adopts(self):
+        first_client = self._client()
+        messages, kwargs = self._first_round(first_client, scope="xproc-a")
+        first_client.close()
+
+        second_client = self._client()
+        try:
+            with mock.patch.object(m, "_pid_alive", return_value=False):
+                completion = second_client.chat.completions.create(
+                    messages=messages, **{**kwargs, "agy_session_scope": "xproc-b"})
+        finally:
+            second_client.close()
+        self.assertEqual(completion.choices[0].finish_reason, "tool_calls")
+        prompts = self._prompts()
+        self.assertIn("Available tools (OpenAI function schema)", prompts[1])
+        # The other scope's record was not consumed by the mismatched request.
+        self.assertTrue(self._record_path("xproc-a").is_file())
+
+    def test_mutated_transcript_falls_back_to_a_full_resend(self):
+        first_client = self._client()
+        messages, kwargs = self._first_round(first_client)
+        first_client.close()
+
+        mutated = [dict(messages[0], content="CALL_TOOL xproc-user edited"), *messages[1:]]
+        second_client = self._client()
+        try:
+            with mock.patch.object(m, "_pid_alive", return_value=False):
+                completion = second_client.chat.completions.create(messages=mutated, **kwargs)
+        finally:
+            second_client.close()
+        self.assertEqual(completion.choices[0].finish_reason, "tool_calls")
+        prompts = self._prompts()
+        self.assertIn("Available tools (OpenAI function schema)", prompts[1])
+        self.assertIn("edited", prompts[1])
+
+    def test_dead_parked_session_falls_back_to_a_fresh_one(self):
+        first_client = self._client()
+        messages, kwargs = self._first_round(first_client)
+        first_client.close()
+        os.environ["FAKE_AGY_LOAD_FAIL"] = "1"  # the resumed session is gone server-side
+
+        second_client = self._client()
+        try:
+            with mock.patch.object(m, "_pid_alive", return_value=False):
+                completion = second_client.chat.completions.create(messages=messages, **kwargs)
+        finally:
+            second_client.close()
+        self.assertEqual(completion.choices[0].finish_reason, "tool_calls")
+        prompts = self._prompts()
+        self.assertIn("xproc-user", prompts[1])
+        self.assertIn("Available tools (OpenAI function schema)", prompts[1])
+
+    def test_expired_record_is_discarded_not_adopted(self):
+        first_client = self._client()
+        messages, kwargs = self._first_round(first_client)
+        first_client.close()
+        record = json.loads(self._record_path().read_text(encoding="utf-8"))
+        record["parked_at"] = time.time() - m.idle_seconds() - 60
+        self._record_path().write_text(json.dumps(record), encoding="utf-8")
+
+        second_client = self._client()
+        try:
+            with mock.patch.object(m, "_pid_alive", return_value=False):
+                completion = second_client.chat.completions.create(messages=messages, **kwargs)
+        finally:
+            second_client.close()
+        self.assertEqual(completion.choices[0].finish_reason, "tool_calls")
+        prompts = self._prompts()
+        self.assertIn("Available tools (OpenAI function schema)", prompts[1])
+
+
 if __name__ == "__main__":
     unittest.main()

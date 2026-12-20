@@ -9,6 +9,11 @@ Process (like agy's own helpers) and writes its pid there; ``FAKE_AGY_HANG=1`` m
 (one JSON string per line); ``FAKE_AGY_MAX_BYTES`` cuts longer prompts the way agy does.
 ``FAKE_AGY_MODE_VALUES`` sets the offered session modes (empty: no mode option) and
 ``FAKE_AGY_MODE_PIN=fail|ignore`` makes the mode change error out or be silently ignored.
+``FAKE_AGY_SESSION_STORE`` names a JSON file used as the on-disk session store (like agy's
+own conversation persistence): ``session/new`` registers the session there and
+``session/load`` resumes a registered one from any later fake process, at default
+model/thought_level/mode like real agy; an unknown id (or ``FAKE_AGY_LOAD_FAIL=1``) fails
+with -32002.
 ``FAKE_AGY_ACK_MISSES=N`` answers the first N ACK prompts of part ``FAKE_AGY_ACK_MISS_PART``
 (default 1) with ``FAKE_AGY_ACK_WRONG`` (default ``ACK 10``) instead of the expected ACK, and
 ``FAKE_AGY_LEVEL_LOG`` appends ``{"ack", "thought_level"}`` for every prompt to that file.
@@ -35,6 +40,34 @@ def update(kind, text):
     send({"jsonrpc": "2.0", "method": "session/update",
           "params": {"sessionId": "s1", "update": {"sessionUpdate": kind,
                                                    "content": {"type": "text", "text": text}}}})
+
+
+def _store_path():
+    return os.environ.get("FAKE_AGY_SESSION_STORE", "").strip()
+
+
+def _store_load():
+    path = _store_path()
+    if not path:
+        return {}
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _store_put(sid, entry):
+    path = _store_path()
+    if not path:
+        return
+    data = _store_load()
+    data[sid] = entry
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(data, fh)
+    os.replace(tmp, path)
 
 
 def result(mid, usage=None):
@@ -118,7 +151,8 @@ for line in sys.stdin:
     msg = json.loads(line)
     method, mid, params = msg.get("method"), msg.get("id"), msg.get("params") or {}
     if method == "initialize":
-        send({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1, "agentCapabilities": {}}})
+        send({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1,
+                                                      "agentCapabilities": {"loadSession": True}}})
     elif method == "session/new":
         fail_flag = os.environ.get("FAKE_AGY_FAIL_ON_FLAG", "").strip()
         if fail_flag and any(arg == fail_flag or arg.startswith(fail_flag + "=") for arg in sys.argv[1:]):
@@ -127,6 +161,19 @@ for line in sys.stdin:
         state["prompts"] = 0
         state["session_cwd"] = params.get("cwd", "")
         sid = os.environ.get("FAKE_AGY_SESSION_ID", "s1")
+        state["session_id"] = sid
+        _store_put(sid, {"prompts": 0})
+        send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": sid, "configOptions": options()}})
+    elif method == "session/load":
+        sid = str(params.get("sessionId") or "")
+        known = sid in _store_load() if _store_path() else sid == state.get("session_id", "s1")
+        if os.environ.get("FAKE_AGY_LOAD_FAIL") == "1" or not known:
+            send({"jsonrpc": "2.0", "id": mid,
+                  "error": {"code": -32002, "message": f"Session not found: {sid}"}})
+            continue
+        state["session_id"] = sid
+        # Like real agy, the resumed session is served at default model/thought_level/mode:
+        # this process's state was never reconfigured.
         send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": sid, "configOptions": options()}})
     elif method == "session/close":
         close_log = os.environ.get("FAKE_AGY_CLOSE_LOG", "").strip()
@@ -156,6 +203,10 @@ for line in sys.stdin:
         send({"jsonrpc": "2.0", "id": mid, "result": {"configOptions": options()}})
     elif method == "session/prompt":
         state["prompts"] += 1
+        if _store_path():
+            entry = _store_load().get(str(params.get("sessionId") or ""), {})
+            entry["prompts"] = int(entry.get("prompts") or 0) + 1
+            _store_put(str(params.get("sessionId") or ""), entry)
         prompt_items = params.get("prompt") or []
         text = prompt_items[0]["text"] if prompt_items else ""
         images = [{"mimeType": item.get("mimeType"), "bytes": len(item.get("data") or "")}
@@ -174,7 +225,8 @@ for line in sys.stdin:
             previous_nonce, current_nonce = current_nonce, nonce_match.group(1)
         seen = dict(state, leaked_secret=bool(os.environ.get("OPENAI_API_KEY")),
                     auto_update_off=os.environ.get("AGY_CLI_DISABLE_AUTO_UPDATE") == "true",
-                    argv=sys.argv[1:], cwd=os.getcwd(), images=images)
+                    argv=sys.argv[1:], cwd=os.getcwd(), images=images,
+                    session_id=params.get("sessionId", ""))
         reply = f"STATE {json.dumps(seen)}"
         ack = re.search(r"Reply only: (ACK (\d+))\]", text)
         if os.environ.get("FAKE_AGY_LEVEL_LOG"):
