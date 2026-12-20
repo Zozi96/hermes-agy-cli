@@ -9,6 +9,9 @@ Process (like agy's own helpers) and writes its pid there; ``FAKE_AGY_HANG=1`` m
 (one JSON string per line); ``FAKE_AGY_MAX_BYTES`` cuts longer prompts the way agy does.
 ``FAKE_AGY_MODE_VALUES`` sets the offered session modes (empty: no mode option) and
 ``FAKE_AGY_MODE_PIN=fail|ignore`` makes the mode change error out or be silently ignored.
+``FAKE_AGY_ACK_MISSES=N`` answers the first N ACK prompts of part ``FAKE_AGY_ACK_MISS_PART``
+(default 1) with ``FAKE_AGY_ACK_WRONG`` (default ``ACK 10``) instead of the expected ACK, and
+``FAKE_AGY_LEVEL_LOG`` appends ``{"ack", "thought_level"}`` for every prompt to that file.
 """
 
 import json
@@ -173,9 +176,18 @@ for line in sys.stdin:
                     auto_update_off=os.environ.get("AGY_CLI_DISABLE_AUTO_UPDATE") == "true",
                     argv=sys.argv[1:], cwd=os.getcwd(), images=images)
         reply = f"STATE {json.dumps(seen)}"
-        ack = re.search(r"Reply only: (ACK \d+)\]", text)
+        ack = re.search(r"Reply only: (ACK (\d+))\]", text)
+        if os.environ.get("FAKE_AGY_LEVEL_LOG"):
+            with open(os.environ["FAKE_AGY_LEVEL_LOG"], "a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"ack": ack.group(1) if ack else None,
+                                     "thought_level": state["thought_level"]}) + "\n")
         if ack:
-            update("agent_message_chunk", ack.group(1))
+            ack_reply = ack.group(1)
+            if (ack.group(2) == os.environ.get("FAKE_AGY_ACK_MISS_PART", "1")
+                    and state.get("ack_misses", 0) < int(os.environ.get("FAKE_AGY_ACK_MISSES") or 0)):
+                state["ack_misses"] = state.get("ack_misses", 0) + 1
+                ack_reply = os.environ.get("FAKE_AGY_ACK_WRONG", "ACK 10")
+            update("agent_message_chunk", ack_reply)
             result(mid)
             continue
         if "produced no tool call Hermes could run" in text:  # the plugin's in-session retry

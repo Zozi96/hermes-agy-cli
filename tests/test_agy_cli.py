@@ -77,6 +77,12 @@ def _alive(pid: int) -> bool:
         return True
 
 
+def _fake_ack_inputs(acks: int) -> int:
+    """Uncached ``inputTokens`` the fake reports over its first *acks* prompts of a session:
+    prompt t carries 100 * t tokens, of which 40 (t = 1) or 100 * (t - 1) are cached."""
+    return sum(100 * t - (40 if t == 1 else 100 * (t - 1)) for t in range(1, acks + 1))
+
+
 def _wait_dead(pid: int, seconds: float = 10.0) -> bool:
     end = time.monotonic() + seconds
     while time.monotonic() < end:
@@ -319,6 +325,28 @@ class PureHelpers(unittest.TestCase):
         self.assertEqual(m._merge_part_usage([None, "bad"]), {})
         self.assertEqual(m._merge_part_usage([{"inputTokens": True, "outputTokens": float("inf")}]), {})
 
+    def test_merge_part_usage_can_sum_the_ack_parts_input_tokens(self):
+        parts = [
+            {"inputTokens": 100, "outputTokens": 7, "cachedReadTokens": 0, "thoughtTokens": 3},
+            {"inputTokens": 210, "outputTokens": 9, "cachedReadTokens": 100, "thoughtTokens": 4},
+            {"inputTokens": 320, "outputTokens": 15, "cachedReadTokens": 210, "thoughtTokens": 5},
+        ]
+        merged = m._merge_part_usage(parts, sum_input=True)
+        self.assertEqual(merged, {
+            "inputTokens": 630, "cachedReadTokens": 210,  # uncached summed, cached from the last part
+            "outputTokens": 31, "thoughtTokens": 12, "totalTokens": 871,  # (630 + 210) prompt + 31 output
+        })
+        # A part without inputTokens adds nothing; the default stays last-part-only.
+        self.assertEqual(m._merge_part_usage([parts[0], None, {"cachedReadTokens": 50}], sum_input=True)["inputTokens"], 100)
+        self.assertEqual(m._merge_part_usage(parts)["inputTokens"], 320)
+
+    def test_max_prompt_bytes_default_and_env_override(self):
+        with mock.patch.dict(os.environ, {"HERMES_AGY_ACP_MAX_PROMPT_BYTES": ""}):
+            self.assertEqual(m.max_prompt_bytes(), 180_000)
+        for raw, expected in (("3000", 3000), ("160000", 160_000), ("not-a-number", 180_000), ("10", m._MIN_PROMPT_BYTES)):
+            with self.subTest(raw=raw), mock.patch.dict(os.environ, {"HERMES_AGY_ACP_MAX_PROMPT_BYTES": raw}):
+                self.assertEqual(m.max_prompt_bytes(), expected)
+
     def test_shell_escapes_inside_tool_call_json_keep_the_call(self):
         # Gemini writes shell escapes (`\$top`, the `'\''` quote idiom, regex `\s`) into JSON strings
         # without doubling the backslash. Strict JSON rejects them; the call used to be dropped.
@@ -545,7 +573,9 @@ class AgainstFakeAgent(unittest.TestCase):
                                                  "FAKE_AGY_CLOSE_LOG", "FAKE_AGY_FAIL_ON_FLAG", "FAKE_AGY_SESSION_ID",
                                                  "HERMES_AGY_ACP_ISOLATE", "HERMES_AGY_ACP_KEEP_HISTORY",
                                                  "FAKE_AGY_RETRY_FAILS", "FAKE_AGY_MODE_VALUES",
-                                                 "FAKE_AGY_MODE_PIN")}
+                                                 "FAKE_AGY_MODE_PIN", "FAKE_AGY_ACK_MISSES",
+                                                 "FAKE_AGY_ACK_MISS_PART", "FAKE_AGY_ACK_WRONG",
+                                                 "FAKE_AGY_LEVEL_LOG")}
         os.environ["OPENAI_API_KEY"] = "sk-test-not-real"
         os.environ["FAKE_AGY_CHILD_PIDFILE"] = self.pidfile
         os.environ.pop("FAKE_AGY_HANG", None)
@@ -561,6 +591,8 @@ class AgainstFakeAgent(unittest.TestCase):
         os.environ.pop("FAKE_AGY_RETRY_FAILS", None)
         os.environ.pop("FAKE_AGY_MODE_VALUES", None)
         os.environ.pop("FAKE_AGY_MODE_PIN", None)
+        for key in ("FAKE_AGY_ACK_MISSES", "FAKE_AGY_ACK_MISS_PART", "FAKE_AGY_ACK_WRONG", "FAKE_AGY_LEVEL_LOG"):
+            os.environ.pop(key, None)
         self.client =m.AgyACPClient(command=sys.executable, args=[FAKE], acp_cwd=self.tmp)
 
     def tearDown(self):
@@ -773,12 +805,14 @@ class AgainstFakeAgent(unittest.TestCase):
         self.assertIn(body, joined)
         self.assertLess(joined.index("START-WORD"), joined.index("filler 750 "))
         self.assertLess(joined.index("filler 750 "), joined.index("END-WORD"))
-        self.assertEqual(completion.usage.prompt_tokens, 100 * len(prompts))
+        # The final part's whole prompt (the context) plus the ACK parts' uncached input tokens.
+        ack_inputs = _fake_ack_inputs(len(prompts) - 1)
+        self.assertEqual(completion.usage.prompt_tokens, 100 * len(prompts) + ack_inputs)
         self.assertEqual(completion.usage.prompt_tokens_details.cached_tokens, 100 * (len(prompts) - 1))
         self.assertLessEqual(completion.usage.prompt_tokens_details.cached_tokens, completion.usage.prompt_tokens)
         self.assertEqual(completion.usage.completion_tokens, 7 * len(prompts))
         self.assertEqual(completion.usage.completion_tokens_details.reasoning_tokens, 3 * len(prompts))
-        self.assertEqual(completion.usage.total_tokens, 100 * len(prompts) + 7 * len(prompts))
+        self.assertEqual(completion.usage.total_tokens, 100 * len(prompts) + ack_inputs + 7 * len(prompts))
 
     def test_stream_form_clarify_round_trip_through_hermes_tool(self):
         from tools.clarify_tool import clarify_tool
@@ -988,7 +1022,7 @@ class AgainstFakeAgent(unittest.TestCase):
         prompts = [json.loads(line) for line in Path(log).read_text(encoding="utf-8").splitlines()]
         self.assertGreater(len(prompts), 2)
 
-    def test_long_prompt_logs_the_ack_prompt_tokens_hermes_does_not_count(self):
+    def test_split_turn_usage_counts_the_ack_parts_input_tokens(self):
         log = os.path.join(self.tmp, "prompts.jsonl")
         os.environ.update(FAKE_AGY_MAX_BYTES="1200", FAKE_AGY_PROMPT_LOG=log, HERMES_AGY_ACP_MAX_PROMPT_BYTES="2048")
         body = "START\n" + ("ack usage filler line\n" * 180) + "END"
@@ -997,13 +1031,155 @@ class AgainstFakeAgent(unittest.TestCase):
                 model="gemini-4-neon", messages=[{"role": "user", "content": body}], timeout=60)
         prompts = Path(log).read_text(encoding="utf-8").splitlines()
         acks = len(prompts) - 1
-        self.assertGreater(acks, 0)
-        # The fake's context grows 100 tokens per prompt, so ACK part t carried a 100 * t prompt.
-        expected = sum(100 * turn for turn in range(1, acks + 1))
-        self.assertIn(f"{acks} ACK part(s) used {expected} prompt tokens that Hermes' usage does not count",
-                      "\n".join(captured.output))
-        # Hermes itself still sees only the final part's prompt.
-        self.assertEqual(completion.usage.prompt_tokens, 100 * (acks + 1))
+        self.assertGreater(acks, 1)
+        # The fake's context grows 100 tokens per prompt, so ACK part t carried a 100 * t prompt
+        # (still logged whole) of which only the uncached input tokens reach Hermes.
+        whole = sum(100 * turn for turn in range(1, acks + 1))
+        uncached = _fake_ack_inputs(acks)
+        self.assertGreater(uncached, 0)
+        self.assertIn(f"{acks} ACK prompt(s) used {whole} prompt tokens; their {uncached} uncached input tokens "
+                      "are added to Hermes' usage", "\n".join(captured.output))
+        # Hermes sees the final part's whole prompt plus the ACK parts' input tokens, not the
+        # quadratic sum of every part's full context.
+        self.assertEqual(completion.usage.prompt_tokens, 100 * (acks + 1) + uncached)
+        self.assertLess(completion.usage.prompt_tokens, 100 * (acks + 1) + whole)
+        self.assertEqual(completion.usage.prompt_tokens_details.cached_tokens, 100 * acks)
+        self.assertEqual(completion.usage.total_tokens, completion.usage.prompt_tokens + 7 * (acks + 1))
+
+    def _split_body(self, tag: str = "") -> str:
+        # Over the 2048-byte test cap, so the request goes out as several parts.
+        return "START\n" + ("split filler line\n" * 180) + "END" + tag
+
+    def _split_request(self, log: str, **kwargs):
+        os.environ.update(FAKE_AGY_PROMPT_LOG=log, HERMES_AGY_ACP_MAX_PROMPT_BYTES="2048")
+        return self.client.chat.completions.create(
+            model="gemini-4-neon", messages=[{"role": "user", "content": self._split_body()}], timeout=60, **kwargs)
+
+    def test_ack_match_is_exact(self):
+        self.assertTrue(m._acked("ACK 1", 1))
+        self.assertTrue(m._acked("ACK 1.", 1))
+        self.assertTrue(m._acked("Sure. ACK 10", 10))
+        self.assertFalse(m._acked("ACK 10", 1))
+        self.assertFalse(m._acked("ACK 12", 1))
+        self.assertFalse(m._acked("ACK 1", 10))
+        self.assertFalse(m._acked("NACK 1x", 1))
+        self.assertFalse(m._acked("", 1))
+
+    def test_ack_miss_resends_the_part_once_then_continues(self):
+        # Part 1 is first answered "ACK 10": under the old substring check that passed for part 1.
+        log = os.path.join(self.tmp, "prompts.jsonl")
+        os.environ.update(FAKE_AGY_ACK_MISSES="1", FAKE_AGY_ACK_WRONG="ACK 10")
+        with self.assertLogs(m.logger.name, level="WARNING") as captured:
+            completion = self._split_request(log)
+        self.assertTrue(completion.choices[0].message.content.startswith("STATE "))
+        prompts = [json.loads(line) for line in Path(log).read_text(encoding="utf-8").splitlines()]
+        firsts = [p for p in prompts if "Reply only: ACK 1]" in p]
+        self.assertEqual(len(firsts), 2, "part 1 must be resent exactly once")
+        self.assertEqual(firsts[0], firsts[1])
+        self.assertEqual(prompts[0], prompts[1])  # the resend follows the miss directly
+        self.assertIn("the last part", prompts[-1])
+        self.assertEqual(sum("the last part" in p for p in prompts), 1)
+        self.assertIn("part 1 of", "\n".join(captured.output))
+        self.assertIn("resending it once", "\n".join(captured.output))
+        self.assertIsNone(self.client._idle)
+
+    def test_ack_missed_twice_aborts_before_the_final_part(self):
+        log = os.path.join(self.tmp, "prompts.jsonl")
+        os.environ.update(FAKE_AGY_ACK_MISSES="2", FAKE_AGY_ACK_WRONG="ACK 10")
+        with self.assertRaises(RuntimeError) as caught:
+            self._split_request(log, agy_session_scope="ack-scope")
+        self.assertIn("part 1 of", str(caught.exception))
+        self.assertIn("not acknowledged even after one resend", str(caught.exception))
+        prompts = [json.loads(line) for line in Path(log).read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(len(prompts), 2)
+        self.assertTrue(all("Reply only: ACK 1]" in p for p in prompts))
+        self.assertFalse(any("the last part" in p for p in prompts), "the final part must never be sent")
+        self.assertIsNone(self.client._idle, "a session with an unacknowledged part must never be parked")
+
+    def test_ack_miss_on_a_later_part_also_resends_only_that_part(self):
+        log = os.path.join(self.tmp, "prompts.jsonl")
+        os.environ.update(FAKE_AGY_ACK_MISSES="1", FAKE_AGY_ACK_MISS_PART="2", FAKE_AGY_ACK_WRONG="ACK 1")
+        completion = self._split_request(log)
+        self.assertTrue(completion.choices[0].message.content.startswith("STATE "))
+        prompts = [json.loads(line) for line in Path(log).read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(sum("Reply only: ACK 1]" in p for p in prompts), 1)
+        self.assertEqual(sum("Reply only: ACK 2]" in p for p in prompts), 2)
+
+    def test_ack_parts_run_at_low_and_the_final_part_at_the_users_level(self):
+        log = os.path.join(self.tmp, "prompts.jsonl")
+        levels = Path(self.tmp) / "levels.jsonl"
+        os.environ["FAKE_AGY_LEVEL_LOG"] = str(levels)
+        for effort, expected in (("xhigh", "xhigh"), ("medium", "medium"), (None, "high")):  # None: session default
+            with self.subTest(effort=effort):
+                levels.write_text("", encoding="utf-8")
+                kwargs = {"reasoning_effort": effort} if effort else {}
+                completion = self._split_request(log, **kwargs)
+                records = [json.loads(line) for line in levels.read_text(encoding="utf-8").splitlines()]
+                acks, final = records[:-1], records[-1]
+                self.assertGreater(len(acks), 1)
+                self.assertTrue(all(r["ack"] for r in acks))
+                self.assertEqual({r["thought_level"] for r in acks}, {"low"})
+                self.assertIsNone(final["ack"])
+                self.assertEqual(final["thought_level"], expected)
+                self.assertEqual(self._state(completion)["thought_level"], expected)
+
+    def test_ack_parts_keep_low_effort_when_the_user_chose_low(self):
+        levels = Path(self.tmp) / "levels.jsonl"
+        os.environ["FAKE_AGY_LEVEL_LOG"] = str(levels)
+        completion = self._split_request(os.path.join(self.tmp, "prompts.jsonl"), reasoning_effort="low")
+        records = [json.loads(line) for line in levels.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual({r["thought_level"] for r in records}, {"low"})
+        self.assertEqual(self._state(completion)["thought_level"], "low")
+
+    def test_reused_session_split_round_restores_the_users_level(self):
+        # Round 1 parks the session at xhigh; round 2's new user message is long enough to split.
+        log = Path(self.tmp) / "prompts.jsonl"
+        levels = Path(self.tmp) / "levels.jsonl"
+        os.environ.update(FAKE_AGY_PROMPT_LOG=str(log), FAKE_AGY_LEVEL_LOG=str(levels),
+                          HERMES_AGY_ACP_MAX_PROMPT_BYTES="2048")
+        kwargs = {"model": "gemini-4-neon", "tools": self._tools(), "timeout": 60,
+                  "agy_session_scope": "level-scope", "reasoning_effort": "xhigh"}
+        user = {"role": "user", "content": "CALL_TOOL"}
+        first = self.client.chat.completions.create(messages=[user], **kwargs)
+        self.assertTrue(first.choices[0].message.tool_calls)
+        first_records = len(levels.read_text(encoding="utf-8").splitlines())
+        assistant = self._assistant_row(first)
+        tool = {"role": "tool", "tool_call_id": first.choices[0].message.tool_calls[0].id,
+                "content": self._split_body()}
+        second = self.client.chat.completions.create(messages=[user, assistant, tool], **kwargs)
+        self.assertTrue(second.choices[0].message.content.startswith("STATE "))
+        records = [json.loads(line) for line in levels.read_text(encoding="utf-8").splitlines()][first_records:]
+        self.assertGreater(len(records), 2, "round 2 should have continued the session in parts")
+        self.assertEqual({r["thought_level"] for r in records[:-1]}, {"low"})
+        self.assertEqual(records[-1]["thought_level"], "xhigh")
+        # The same agy session carried on (no fresh transcript with the tool schema).
+        self.assertFalse(any("Available tools (OpenAI function schema)" in json.loads(line)
+                             for line in log.read_text(encoding="utf-8").splitlines()[first_records:]))
+
+    def test_default_cap_sends_175k_whole_and_splits_larger_prompts(self):
+        os.environ.pop("HERMES_AGY_ACP_MAX_PROMPT_BYTES", None)
+        self.assertEqual(m.max_prompt_bytes(), 180_000)
+        log = Path(self.tmp) / "prompts.jsonl"
+        os.environ["FAKE_AGY_PROMPT_LOG"] = str(log)
+        line = "x" * 99 + "\n"
+        for size, sends in ((172_000, 1), (190_000, 2)):
+            with self.subTest(size=size):
+                log.write_text("", encoding="utf-8")
+                body = line * (size // len(line))
+                completion = self.client.chat.completions.create(
+                    model="gemini-4-neon", messages=[{"role": "user", "content": body}], timeout=60)
+                self.assertTrue(completion.choices[0].message.content.startswith("STATE "))
+                prompts = [json.loads(p) for p in log.read_text(encoding="utf-8").splitlines()]
+                self.assertEqual(len(prompts), sends)
+                total = sum(len(p.encode("utf-8")) for p in prompts)
+                if sends == 1:
+                    # ~175 KB went out as one message: the old 160 KB cap would have split it.
+                    self.assertGreater(total, 170_000)
+                    self.assertLess(total, 180_000)
+                    self.assertNotIn("Reply only: ACK", prompts[0])
+                else:
+                    self.assertIn("Reply only: ACK 1]", prompts[0])
+                    self.assertTrue(all(len(p.encode("utf-8")) <= 180_000 for p in prompts))
 
     def test_helper_processes_die_with_the_turn(self):
         self._ask(model="gemini-4-neon")

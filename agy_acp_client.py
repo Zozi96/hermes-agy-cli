@@ -68,7 +68,10 @@ _FINISH_REASONS = {"end_turn": "stop", "max_tokens": "length", "max_turn_request
 # Fallback scrub when Hermes' env policy cannot be imported: provider keys and anything secret-shaped.
 # agy cuts one session/prompt past ~191 KB of text and keeps only the head ("<truncated N bytes>"),
 # which drops the newest messages of a long Hermes transcript. Longer prompts go out in parts.
-DEFAULT_MAX_PROMPT_BYTES = 160_000
+# 180 KB leaves ~11 KB of headroom under that cut while splitting fewer mid-size transcripts.
+DEFAULT_MAX_PROMPT_BYTES = 180_000
+# thought_level for the intermediate "Reply only: ACK n" parts of a split prompt: they need no reasoning.
+_ACK_THOUGHT_LEVEL = "low"
 _MIN_PROMPT_BYTES = 2_048
 _PART_HEADER_RESERVE = 400
 # Long enough to outlast a build or test run between tool rounds: a parked child that expires
@@ -244,6 +247,10 @@ class _Continuation:
     nonces: frozenset[str] = frozenset()
     # The session scope this channel is parked under in the client's pool.
     scope: str = ""
+    # thought_level values the selected model offers, and the level the session answers at
+    # ("" when unknown): a split prompt drops to low for its ACK parts and restores this one.
+    thought_levels: tuple[str, ...] = ()
+    thought_level: str = ""
 
 
 @dataclass
@@ -462,7 +469,7 @@ def _usage(raw: Any) -> Any:
     )
 
 
-def _merge_part_usage(raws: list[Any]) -> dict[str, int]:
+def _merge_part_usage(raws: list[Any], *, sum_input: bool = False) -> dict[str, int]:
     """Combine usage across multipart ``session/prompt`` calls in one agy session.
 
     Each part carries the full accumulated session context up to that point, so prompt-side
@@ -470,6 +477,11 @@ def _merge_part_usage(raws: list[Any]) -> dict[str, int]:
     that triggers premature Hermes compression). Output and reasoning tokens are generated per
     call and summed across parts; the total is that part's whole prompt (see ``_prompt_tokens``)
     plus the summed output.
+
+    With ``sum_input`` (the ACK parts of a split prompt), ``inputTokens`` — agy's *uncached*
+    prompt tokens, which grow linearly with what each part adds — is summed across every part
+    instead, so the parts' prompt cost reaches Hermes; cached counts still come from the last
+    part, so the full context is not re-counted once per part.
     """
     dicts = [raw for raw in raws if isinstance(raw, dict)]
     if not dicts:
@@ -483,6 +495,10 @@ def _merge_part_usage(raws: list[Any]) -> dict[str, int]:
     for key in prompt_keys:
         if (value := _token_count(prompt_source.get(key))) is not None:
             merged[key] = value
+    if sum_input:
+        inputs = [v for raw in dicts if (v := _token_count(raw.get("inputTokens"))) is not None]
+        if inputs:
+            merged["inputTokens"] = sum(inputs)
     for key in ("outputTokens", "thoughtTokens"):
         values = [v for raw in dicts if (v := _token_count(raw.get(key))) is not None]
         if values:
@@ -552,6 +568,11 @@ def _part_header(index: int, count: int) -> str:
                 f"Reply only: ACK {index}]\n")
     return (f"[agy-cli: part {count} of {count}, the last part. Parts 1-{count - 1} are the previous messages. "
             f"Treat parts 1-{count} as one message and respond to it now.]\n")
+
+
+def _acked(reply: str, index: int) -> bool:
+    """True when *reply* carries ``ACK <index>`` as a whole token: "ACK 1" must not match "ACK 10"."""
+    return re.search(rf"\bACK {index}\b", reply) is not None
 
 
 def _with_execute_code_hint(tool: dict[str, Any]) -> dict[str, Any]:
@@ -2898,14 +2919,21 @@ class AgyACPClient(ACPClient):
                         logger.warning("%s does not offer model %r; using the session default.", self.label, model)
                 turn.model = chosen
                 effort = suffix_effort or turn.effort
-                levels = _option_values(_config_option(session, "thought_level"))
+                level_option = _config_option(session, "thought_level")
+                levels = _option_values(level_option)
+                thought_levels = tuple(levels)
+                # The level the final answer runs at: the session default unless set below. A split
+                # prompt's ACK parts drop to low and come back to exactly this level.
+                thought_level = str((level_option or {}).get("currentValue") or "")
                 if effort and effort in levels:
                     try:
                         request("session/set_config_option",
                                 {"sessionId": session_id, "configId": "thought_level", "value": effort})
+                        thought_level = effort
                     except (RuntimeError, TimeoutError, OSError) as exc:
                         logger.warning("%s thought_level %r failed; using the session default: %s", self.label, effort, exc)
                         turn.setup_ok = False
+                        thought_level = ""  # the session's level is unknown: leave it alone
                 # Neither case below is a setup failure: a model without that level runs at its own
                 # default in every fresh session too, so a parked session stays equivalent and may be
                 # reused. Only a failed RPC leaves the state unknown.
@@ -2921,6 +2949,12 @@ class AgyACPClient(ACPClient):
                 # asking anyone — and the session would otherwise inherit whatever mode the user's
                 # own agy settings default to. A session that cannot be pinned is not used.
                 self._pin_default_mode(session, session_id, request)
+                if turn.channel is not None:
+                    turn.channel.thought_levels, turn.channel.thought_level = thought_levels, thought_level
+            elif channel is not None:
+                thought_levels, thought_level = channel.thought_levels, channel.thought_level
+            else:  # pragma: no cover - reusing implies a channel (checked above)
+                thought_levels, thought_level = (), ""
             if timing_enabled():
                 logger.info("%s timing session+selection=%.3fs", self.label, time.perf_counter() - session_started)
             if reusing:
@@ -2977,28 +3011,62 @@ class AgyACPClient(ACPClient):
                             self.label, str(reusing).lower(), prompt_bytes, len(parts))
             usages: list[Any] = []
             ack_started = time.perf_counter()
+            # "Reply only: ACK n" needs no reasoning, so the ACK parts run at low whatever effort the
+            # user chose; the final part gets the user's level back. Only when that level is known
+            # and offered (else it could not be restored) and low is offered too.
+            lowered = bool(len(parts) > 1 and _ACK_THOUGHT_LEVEL in thought_levels
+                           and thought_level in thought_levels and thought_level != _ACK_THOUGHT_LEVEL)
+            if lowered:
+                try:
+                    request("session/set_config_option", {"sessionId": session_id, "configId": "thought_level",
+                                                          "value": _ACK_THOUGHT_LEVEL})
+                except (RuntimeError, OSError) as exc:
+                    # Costlier ACKs, nothing worse; the level is restored before the final part either way.
+                    logger.warning("%s could not lower thought_level to %r for the ACK parts; they run at %r: %s",
+                                   self.label, _ACK_THOUGHT_LEVEL, thought_level, exc)
             for index, part in enumerate(parts[:-1], 1):
+                part_text = _part_header(index, len(parts)) + part
+                for attempt in (1, 2):
+                    if self._turn_stopped(turn):
+                        raise RuntimeError("Antigravity ACP request was cancelled.")
+                    ack_text: list[str] = []
+                    ack = request("session/prompt", {"sessionId": session_id, "prompt": [
+                        {"type": "text", "text": part_text}]}, text_parts=ack_text, reasoning_parts=[])
+                    usages.append(ack.get("usage") if isinstance(ack, dict) else None)
+                    reply = "".join(ack_text)
+                    if _acked(reply, index):
+                        break
+                    # A part only counts as delivered when agy answers with exactly its ACK: a truncated
+                    # or refused part used to pass silently and the answer then lacked the middle of the
+                    # request. The session now holds a stray reply (and, after a resend, the part
+                    # twice), so it is never parked.
+                    turn.ack_ok = False
+                    if attempt == 1:
+                        logger.warning("%s part %d of %d was not ACKed (reply: %.120s); resending it once.",
+                                       self.label, index, len(parts), reply)
+                        continue
+                    raise RuntimeError(
+                        f"{self.label} part {index} of {len(parts)} of a split prompt was not acknowledged even "
+                        f"after one resend (reply: {reply[:120]!r}), so the request was stopped rather than "
+                        "answered with the middle of it missing.")
+            if lowered:
                 if self._turn_stopped(turn):
                     raise RuntimeError("Antigravity ACP request was cancelled.")
-                ack_text: list[str] = []
-                ack = request("session/prompt", {"sessionId": session_id, "prompt": [
-                    {"type": "text", "text": _part_header(index, len(parts)) + part}]},
-                    text_parts=ack_text, reasoning_parts=[])
-                usages.append(ack.get("usage") if isinstance(ack, dict) else None)
-                # The part only counts as delivered if agy answered with the expected ACK;
-                # a truncated or refused part used to pass silently and the final answer
-                # then quietly lacked the middle of the request.
-                if f"ACK {index}" not in "".join(ack_text):
-                    turn.ack_ok = False
-                    logger.warning("%s part %d of %d was not ACKed (reply: %.120s); "
-                                   "the answer may be based on an incomplete request.",
-                                   self.label, index, len(parts), "".join(ack_text))
-            # Hermes is told only the last part's prompt (see _merge_part_usage), so log what the
-            # ACK parts consumed: otherwise a full resend's real cost never shows up anywhere.
+                try:
+                    request("session/set_config_option", {"sessionId": session_id, "configId": "thought_level",
+                                                          "value": thought_level})
+                except (RuntimeError, OSError) as exc:
+                    raise RuntimeError(
+                        f"{self.label} could not restore thought_level {thought_level!r} after the ACK parts, so "
+                        f"the request was stopped rather than answered at {_ACK_THOUGHT_LEVEL!r}: {exc}") from exc
+            # Hermes counts the ACK parts' uncached input tokens (see _merge_part_usage); the log
+            # keeps their whole prompt size, cached part included, so a full resend's cost is visible.
             ack_usages = [usage for usage in usages if isinstance(usage, dict)]
             if ack_usages:
-                logger.info("%s %d ACK part(s) used %d prompt tokens that Hermes' usage does not count",
-                            self.label, len(ack_usages), sum(_prompt_tokens(usage) for usage in ack_usages))
+                logger.info("%s %d ACK prompt(s) used %d prompt tokens; their %d uncached input tokens "
+                            "are added to Hermes' usage", self.label, len(ack_usages),
+                            sum(_prompt_tokens(usage) for usage in ack_usages),
+                            sum(_token_count(usage.get("inputTokens")) or 0 for usage in ack_usages))
             if timing_enabled() and usages:
                 logger.info("%s timing ack_parts=%d %.3fs", self.label, len(usages), time.perf_counter() - ack_started)
             final = parts[-1] if len(parts) == 1 else _part_header(len(parts), len(parts)) + parts[-1]
@@ -3022,7 +3090,7 @@ class AgyACPClient(ACPClient):
                 live_reasoning.flush_pending()
             turn.result = dict(result) if isinstance(result, dict) else {}
             if usages:
-                turn.result["usage"] = _merge_part_usage([*usages, turn.result.get("usage")])
+                turn.result["usage"] = _merge_part_usage([*usages, turn.result.get("usage")], sum_input=True)
             if turn.timed_out and not self._cancelled:
                 raise TimeoutError(timeout_text)
             success = True
