@@ -274,7 +274,9 @@ class _Continuation:
     digest: bytes = b""
     call_ids: tuple[str, ...] = ()
     timer: threading.Timer | None = None
-    # Per-message and per-setting hashes of the digest, kept only to name what changed on a miss.
+    # Per-message and per-setting hashes of the digest: the next round verifies the parked
+    # prefix against them instead of re-dumping the whole transcript, and a miss names what
+    # changed from them.
     message_hashes: tuple[str, ...] = ()
     context_hashes: dict[str, str] = field(default_factory=dict)
     # Parts of the parked reply that never reached Hermes, told to agy once in the next round.
@@ -319,6 +321,10 @@ class _Turn:
     stripped_envelope: bool = False
     envelope_cut: bool = False
     retry_notice: str = ""
+    # Per-message hashes of the parked prefix this turn's tail check already verified, and how
+    # many messages they cover: parking reuses them instead of re-hashing the whole prefix.
+    prefix_hashes: tuple[str, ...] = ()
+    prefix_count: int = 0
 
 
 _TURN: contextvars.ContextVar[_Turn | None] = contextvars.ContextVar("agy_cli_turn", default=None)
@@ -1832,30 +1838,53 @@ class AgyACPClient(ACPClient):
     def _terminate_process(self, proc: subprocess.Popen[str]) -> None:  # type: ignore[override]
         kill_process_tree(proc)
 
+    def _digest_parts(self, messages: Any, *, scope: str, model: Any, effort: str | None,
+                      tools: Any, tool_choice: Any,
+                      known_hashes: tuple[str, ...] = ()) -> tuple[bytes, tuple[str, ...], dict[str, str]]:
+        """Digest of the reuse boundary as ``(digest, per-message hashes, per-setting hashes)``.
+
+        The digest is chained from the per-setting hash and the sequence of per-message short
+        hashes — never from a serialization of the whole transcript — so a round pays one
+        per-message pass, not a full-payload dump plus a second pass to hash its parts. The
+        first ``len(known_hashes)`` messages are not re-canonicalized: their hashes were
+        computed earlier in this same round, over the same message objects (the parked-prefix
+        check), and only the tail past them needs fresh work. Raises whatever the canonical
+        dump raises; callers translate that to the empty digest."""
+        items = list(messages or [])
+        canonical_messages = []
+        for message in items[len(known_hashes):]:
+            if not isinstance(message, dict):
+                raise TypeError("transcript message is not an object")
+            canonical_messages.append(_canonical_message(message))
+        context = {
+            "scope": scope, "cwd": self._hermes_cwd, "isolated": isolation_enabled(),
+            "model": str(model or ""), "effort": effort or "",
+            "tools": tools or [], "tool_choice": tool_choice,
+        }
+        message_hashes = known_hashes + tuple(_short_hash(message) for message in canonical_messages)
+        context_hashes = {key: _short_hash(value) for key, value in context.items()}
+        chained = hashlib.sha256(_short_hash(context).encode("ascii"))
+        for message_hash in message_hashes:
+            chained.update(message_hash.encode("ascii"))
+        return chained.digest(), message_hashes, context_hashes
+
     def _continuation_digest(self, messages: Any, *, scope: str, model: Any, effort: str | None,
-                             tools: Any, tool_choice: Any, detail: dict[str, Any] | None = None) -> bytes:
+                             tools: Any, tool_choice: Any, detail: dict[str, Any] | None = None,
+                             known_hashes: tuple[str, ...] = ()) -> bytes:
         """Canonical digest of the reuse boundary; empty means unrepresentable, hence one-shot.
 
         With *detail*, also fills per-message and per-setting hashes so a later miss can name
         what changed."""
         try:
-            canonical_messages = []
-            for message in messages or []:
-                if not isinstance(message, dict):
-                    raise TypeError("transcript message is not an object")
-                canonical_messages.append(_canonical_message(message))
-            payload = {
-                "scope": scope, "cwd": self._hermes_cwd, "isolated": isolation_enabled(),
-                "model": str(model or ""), "effort": effort or "",
-                "tools": tools or [], "tool_choice": tool_choice, "messages": canonical_messages,
-            }
-            text = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
-            if detail is not None:
-                detail["messages"] = tuple(_short_hash(message) for message in canonical_messages)
-                detail["context"] = {key: _short_hash(value) for key, value in payload.items() if key != "messages"}
-            return hashlib.sha256(text.encode("utf-8")).digest()
+            digest, message_hashes, context_hashes = self._digest_parts(
+                messages, scope=scope, model=model, effort=effort, tools=tools,
+                tool_choice=tool_choice, known_hashes=known_hashes)
         except (TypeError, ValueError, RecursionError, UnicodeError):
             return b""
+        if detail is not None:
+            detail["messages"] = message_hashes
+            detail["context"] = context_hashes
+        return digest
 
     @staticmethod
     def _digest_difference(saved: _Continuation, detail: dict[str, Any], messages: list[dict[str, Any]]) -> str:
@@ -1968,8 +1997,14 @@ class AgyACPClient(ACPClient):
         digest = self._continuation_digest(messages[:saved.count], scope=turn.scope, model=kwargs.get("model"),
                                            effort=turn.effort, tools=kwargs.get("tools"),
                                            tool_choice=kwargs.get("tool_choice"), detail=detail)
-        if not digest or digest != saved.digest:
+        # The digest is a chained hash of exactly these per-message and per-setting hashes,
+        # so comparing them is the digest comparison — and it leaves the verified prefix
+        # hashes on the turn for parking to reuse instead of hashing the prefix twice.
+        if (not digest or tuple(detail.get("messages") or ()) != saved.message_hashes
+                or detail.get("context") != saved.context_hashes):
             return None, self._digest_difference(saved, detail, messages)
+        turn.prefix_hashes = tuple(detail.get("messages") or ())
+        turn.prefix_count = saved.count
         turn.tail_roles = tuple(str(message.get("role") or "") for message in tail)
         return tail, ""
 
@@ -2721,9 +2756,13 @@ class AgyACPClient(ACPClient):
                     expected = [*full_messages, {"role": "assistant", "content": visible_content,
                                                  "tool_calls": valid if can_park_tools else []}]
                     detail: dict[str, Any] = {}
-                    digest = self._continuation_digest(expected, scope=turn.scope, model=digest_model,
-                                                       effort=turn.effort, tools=digest_tools,
-                                                       tool_choice=digest_choice, detail=detail)
+                    digest = self._continuation_digest(
+                        expected, scope=turn.scope, model=digest_model,
+                        effort=turn.effort, tools=digest_tools, tool_choice=digest_choice,
+                        detail=detail,
+                        known_hashes=(turn.prefix_hashes
+                                      if turn.prefix_count and len(turn.prefix_hashes) == turn.prefix_count
+                                      and turn.prefix_count <= len(expected) else ()))
                     channel.count = len(expected)
                     channel.digest = digest
                     channel.call_ids = tuple(ids) if can_park_tools else ()

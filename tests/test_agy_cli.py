@@ -703,6 +703,92 @@ class PureHelpers(unittest.TestCase):
         self.assertEqual(usage.total_tokens, 60529)
         self.assertEqual(usage.total_tokens, usage.prompt_tokens + usage.completion_tokens)
 
+    def _digest_client(self):
+        tmp = self.enterContext(tempfile.TemporaryDirectory(ignore_cleanup_errors=True))
+        return m.AgyACPClient(command=sys.executable, args=[FAKE], acp_cwd=tmp)
+
+    def test_continuation_digest_reuses_known_prefix_hashes(self):
+        client = self._digest_client()
+        messages = [
+            {"role": "user", "content": "one"},
+            {"role": "assistant", "content": "two"},
+            {"role": "user", "content": "three"},
+            {"role": "assistant", "content": "four"},
+        ]
+        kwargs = dict(scope="scope", model="gemini-4-neon", effort=None, tools=[], tool_choice=None)
+        detail: dict = {}
+        digest = client._continuation_digest(messages, detail=detail, **kwargs)
+        self.assertTrue(digest)
+        self.assertEqual(len(detail["messages"]), 4)
+        # With the first three hashes known, only the tail message is re-canonicalized,
+        # and the digest and detail come out identical.
+        with mock.patch.object(m, "_canonical_message", wraps=m._canonical_message) as spy:
+            again_detail: dict = {}
+            again = client._continuation_digest(messages, detail=again_detail,
+                                                known_hashes=detail["messages"][:3], **kwargs)
+        self.assertEqual(spy.call_count, 1)
+        self.assertEqual(again, digest)
+        self.assertEqual(again_detail, detail)
+        # The digest still moves when the tail moves, and when the head moves.
+        tail_changed = [*messages[:3], {"role": "assistant", "content": "FOUR"}]
+        self.assertNotEqual(client._continuation_digest(tail_changed, **kwargs), digest)
+        head_changed = [{"role": "user", "content": "ONE"}, *messages[1:]]
+        self.assertNotEqual(client._continuation_digest(head_changed, **kwargs), digest)
+        # Unrepresentable input keeps the empty-digest fallback.
+        self.assertEqual(client._continuation_digest([{"role": "user"}, "nope"], **kwargs), b"")
+
+    def test_continuation_tail_accepts_by_hashes_and_names_what_changed(self):
+        client = self._digest_client()
+        messages = [
+            {"role": "user", "content": "one"},
+            {"role": "assistant", "content": "two"},
+            {"role": "user", "content": "three"},
+        ]
+        kwargs = {"model": "gemini-4-neon", "tools": [], "tool_choice": None}
+        detail: dict = {}
+        digest = client._continuation_digest(messages[:2], scope="scope", detail=detail,
+                                             model="gemini-4-neon", effort=None, tools=[], tool_choice=None)
+        self.assertTrue(digest)
+
+        def saved_channel():
+            proc = mock.Mock()
+            proc.poll.return_value = None
+            return m._Continuation(
+                stack=contextlib.ExitStack(), session={}, request=None, proc=proc,
+                count=2, digest=digest,
+                message_hashes=tuple(detail["messages"]), context_hashes=dict(detail["context"]))
+
+        # Unchanged prefix: the tail is offered, the verified hashes ride on the turn, and
+        # parking the round then canonicalizes each message exactly once across both calls.
+        turn = m._Turn(scope="scope")
+        with mock.patch.object(m, "_canonical_message", wraps=m._canonical_message) as spy:
+            tail, miss = client._continuation_tail(saved_channel(), messages, turn, kwargs)
+            self.assertEqual(tail, messages[2:])
+            self.assertEqual(miss, "")
+            self.assertEqual(turn.prefix_count, 2)
+            self.assertEqual(turn.prefix_hashes, tuple(detail["messages"]))
+            expected = [*messages, {"role": "assistant", "content": "answer", "tool_calls": []}]
+            parked_detail: dict = {}
+            parked = client._continuation_digest(
+                expected, scope="scope", model="gemini-4-neon", effort=None, tools=[],
+                tool_choice=None, detail=parked_detail,
+                known_hashes=(turn.prefix_hashes if turn.prefix_count else ()))
+            self.assertTrue(parked)
+            self.assertEqual(parked_detail["messages"][:2], tuple(detail["messages"]))
+        self.assertEqual(spy.call_count, len(expected))
+
+        # Changed prefix message: still a miss, naming the first changed message as before.
+        changed = [{"role": "user", "content": "ONE"}, *messages[1:]]
+        tail, miss = client._continuation_tail(saved_channel(), changed, m._Turn(scope="scope"), kwargs)
+        self.assertIsNone(tail)
+        self.assertEqual(miss, "transcript changed at message 1 (user)")
+
+        # Changed setting: still a miss, naming the setting as before.
+        tail, miss = client._continuation_tail(saved_channel(), messages, m._Turn(scope="scope"),
+                                                {**kwargs, "model": "gemini-4-hydrogen"})
+        self.assertIsNone(tail)
+        self.assertEqual(miss, "model changed")
+
 
 class AgainstFakeAgent(unittest.TestCase):
     def setUp(self):
