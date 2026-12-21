@@ -497,6 +497,56 @@ class PureHelpers(unittest.TestCase):
         m._mark_capped(call, 5)
         self.assertIn("asked for 5 more tool call(s) after this one", projected(call.id))
 
+    def test_replayed_results_name_their_call_arguments_compactly(self):
+        def call(call_id, name, arguments):
+            return {"id": call_id, "type": "function", "function": {"name": name, "arguments": arguments}}
+
+        transcript = [
+            {"role": "assistant", "content": "", "tool_calls": [
+                call("r1", "read_file", json.dumps({"path": "/w/a.cs", "offset": 85, "limit": 40,
+                                                    m._NONCE_KEY: "abcd1234"})),
+                call("p1", "patch", {"path": "/w/b.cs", "old_string": "o" * 900, "new_string": "n" * 20}),
+                call("t1", "terminal", {"command": "dotnet test " + "x" * 300}),
+                call("s1", "skills_list", "{}"),
+                call("q1", "clarify", {"questions": [{"question": "q" * 300}]}),
+            ]},
+            {"role": "tool", "tool_call_id": "r1", "content": "body"},
+            {"role": "tool", "tool_call_id": "p1", "content": "diff"},
+            {"role": "tool", "tool_call_id": "t1", "content": "out"},
+            {"role": "tool", "tool_call_id": "s1", "content": "[]"},
+            {"role": "tool", "tool_call_id": "q1", "content": "answers"},
+        ]
+        short = m._project_tool_results(transcript)
+        self.assertEqual(short[1]["content"], "Result of Hermes tool read_file (call id r1):\nbody")
+        full = m._project_tool_results(transcript, with_arguments=True)
+        self.assertEqual(full[1]["content"], 'Result of Hermes tool read_file (call id r1) called with '
+                                             '{"path": "/w/a.cs", "offset": 85, "limit": 40}:\nbody')
+        self.assertNotIn("abcd1234", full[1]["content"], "the turn nonce never reaches a label")
+        # Bulk payloads keep only their length; short ones stay whole.
+        self.assertIn('"old_string": "<900 chars>", "new_string": "nnnnnnnnnnnnnnnnnnnn"', full[2]["content"])
+        # Other long values are cut, and the label stays bounded.
+        label = full[3]["content"].split("\n", 1)[0]
+        self.assertIn('"command": "dotnet test xxx', label)
+        self.assertIn("…", label)
+        self.assertLess(len(label), 60 + m._ARGUMENT_SUMMARY_CHARS)
+        # No arguments, no suffix; a short nested value stays JSON, a long one becomes cut text.
+        self.assertEqual(full[4]["content"], "Result of Hermes tool skills_list (call id s1):\n[]")
+        self.assertIn('called with {"questions": "[{\\"question\\": \\"qqq', full[5]["content"])
+        nested = m._arguments_summary(call("n1", "search_files", {"pattern": "x", "paths": ["/a", "/b"]}))
+        self.assertEqual(nested, '{"pattern": "x", "paths": ["/a", "/b"]}')
+        # One replay's summaries share a budget, spent on the newest results first.
+        many = [{"role": "assistant", "content": "", "tool_calls": [
+            call(f"c{n}", "read_file", {"path": f"/w/file{n:02}.cs"}) for n in range(10)]}]
+        many += [{"role": "tool", "tool_call_id": f"c{n}", "content": "r"} for n in range(10)]
+        one = len(m._arguments_summary(many[0]["tool_calls"][0]))
+        with mock.patch.object(m, "_ARGUMENT_SUMMARIES_TOTAL_CHARS", one * 3 + 1):
+            labelled = m._project_tool_results(many, with_arguments=True)
+        self.assertEqual(["called with" in row["content"] for row in labelled[1:]], [False] * 7 + [True] * 3)
+        # The projection never changes how the transcript hashes: the digest sees the short form.
+        self.assertEqual([m._canonical_message(x) for x in short],
+                         [m._canonical_message(x) for x in m._project_tool_results(transcript)])
+        self.assertNotEqual(full[1]["content"], short[1]["content"])
+
     def test_old_nonce_feedback_never_asks_to_reissue_a_call_that_may_have_run(self):
         transcript = [{"role": "user", "content": "go"},
                       {"role": "assistant", "content": "", "tool_calls": [
@@ -1161,7 +1211,9 @@ class AgainstFakeAgent(unittest.TestCase):
         self.assertIn("Use only the listed Hermes tools", prompts[0])
         self.assertIn("call Hermes clarify, not a text menu", prompts[0])
         self.assertLess(prompts[0].index("Use only the listed Hermes tools"), prompts[0].index("Conversation transcript:"))
-        self.assertIn(f"Result of Hermes tool clarify (call id {call.id}):", prompts[-1])
+        # A scopeless call is a fresh session: the replayed result names its call's arguments.
+        self.assertIn(f'Result of Hermes tool clarify (call id {call.id}) called with {{"questions": [{{"question": "Pick one"',
+                      prompts[-1])
         self.assertIn('"outcome": "submitted"', prompts[-1])
         self.assertIn("custom", prompts[-1])
         transcript = prompts[-1].split("Conversation transcript:", 1)[1]
@@ -1565,6 +1617,68 @@ class AgainstFakeAgent(unittest.TestCase):
         self.assertIn(f"Result of Hermes tool skills_list (call id {call2}):", prompts[2])
         self.assertIn("second-result", prompts[2])
         self.assertNotIn("first-result", prompts[2])
+
+    def test_fresh_replay_names_call_arguments_and_continued_rounds_do_not(self):
+        log = Path(self.tmp) / "prompts.jsonl"
+        os.environ["FAKE_AGY_PROMPT_LOG"] = str(log)
+        user = {"role": "user", "content": "CALL_WITH_ARGS go"}
+        kwargs = {"model": "gemini-4-neon", "tools": self._tools(), "timeout": 60}
+
+        first = self.client.chat.completions.create(messages=[user], agy_session_scope="args-a", **kwargs)
+        assistant1 = self._assistant_row(first)
+        call1 = first.choices[0].message.tool_calls[0].id
+        tool1 = {"role": "tool", "tool_call_id": call1, "content": "first-result"}
+        transcript = [user, assistant1, tool1]
+        # A continued round: the session already holds the call, so the label stays short.
+        self.client.chat.completions.create(messages=transcript, agy_session_scope="args-a", **kwargs)
+        # A fresh session (another scope) gets the whole transcript and each call's arguments.
+        third = self.client.chat.completions.create(messages=transcript, agy_session_scope="args-b", **kwargs)
+        assistant3 = self._assistant_row(third)
+        call3 = third.choices[0].message.tool_calls[0].id
+        tool3 = {"role": "tool", "tool_call_id": call3, "content": "third-result"}
+        # The arguments in the fresh replay never change the parked digest: the next round reuses.
+        self.client.chat.completions.create(messages=[*transcript, assistant3, tool3],
+                                            agy_session_scope="args-b", **kwargs)
+
+        prompts = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(len(prompts), 4)
+        self.assertIn("Continue the same Hermes request", prompts[1])
+        self.assertIn(f"Result of Hermes tool skills_list (call id {call1}):\nfirst-result", prompts[1])
+        self.assertNotIn("called with", prompts[1])
+        self.assertIn("Available tools (OpenAI function schema)", prompts[2])
+        self.assertIn(f'Result of Hermes tool skills_list (call id {call1}) called with '
+                      f'{{"query": "args-marker", "content": "<500 chars>"}}:', prompts[2])
+        self.assertNotIn("x" * 200, prompts[2])
+        self.assertIn("Continue the same Hermes request", prompts[3])
+        self.assertIn(f"Result of Hermes tool skills_list (call id {call3}):\nthird-result", prompts[3])
+        self.assertNotIn("first-result", prompts[3])
+
+    def test_native_agy_tool_is_logged_and_the_next_round_is_told_once(self):
+        log = Path(self.tmp) / "prompts.jsonl"
+        os.environ["FAKE_AGY_PROMPT_LOG"] = str(log)
+        user = {"role": "user", "content": "NATIVE_TOOL go"}
+        kwargs = {"model": "gemini-4-neon", "tools": self._tools(), "timeout": 60, "agy_session_scope": "native"}
+
+        with self.assertLogs(m.logger, level="WARNING") as logs:
+            first = self.client.chat.completions.create(messages=[user], **kwargs)
+        self.assertEqual([c.id for c in first.choices[0].message.tool_calls], ["after_native"])
+        self.assertTrue(any("native tool 'manage_task'" in line for line in logs.output), logs.output)
+        assistant1 = self._assistant_row(first)
+        tool1 = {"role": "tool", "tool_call_id": "after_native", "content": "native-result"}
+        second = self.client.chat.completions.create(messages=[user, assistant1, tool1], **kwargs)
+        assistant2 = {"role": "assistant", "content": second.choices[0].message.content}
+        follow_up = {"role": "user", "content": "follow-up"}
+        self.client.chat.completions.create(messages=[user, assistant1, tool1, assistant2, follow_up], **kwargs)
+
+        prompts = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(len(prompts), 3)
+        self.assertIn("manage_task included", prompts[0])
+        self.assertIn("batch independent reads and searches", prompts[0])
+        self.assertIn("Continue the same Hermes request", prompts[1])
+        self.assertIn("your previous reply ran native Antigravity tools (manage_task)", prompts[1])
+        self.assertIn("Continue the same Hermes conversation", prompts[2])
+        self.assertNotIn("native Antigravity tools (", prompts[2])
+        self.assertNotIn("batch independent reads", prompts[1], "the efficiency rules ride only turn 1")
 
     def test_continuation_invalidation_matrix_falls_back_to_full_resend(self):
         kinds = ("changed_scope", "changed_model", "changed_tools", "changed_effort", "mutated_prefix",
@@ -3706,12 +3820,14 @@ class CrossProcessParking(unittest.TestCase):
         self.store = Path(self.tmp) / "sessions.json"
         self.log = Path(self.tmp) / "prompts.jsonl"
         keys = ("FAKE_AGY_SESSION_STORE", "FAKE_AGY_PROMPT_LOG", "FAKE_AGY_LOAD_FAIL",
-                "HERMES_AGY_ACP_REUSE", "HERMES_AGY_ACP_IDLE_SECONDS", "OPENAI_API_KEY")
+                "HERMES_AGY_ACP_REUSE", "HERMES_AGY_ACP_IDLE_SECONDS", "OPENAI_API_KEY",
+                "FAKE_AGY_SESSION_ID", "FAKE_AGY_LOAD_REPLAY")
         self._env = {k: os.environ.get(k) for k in keys}
         os.environ["OPENAI_API_KEY"] = "sk-test-not-real"
         os.environ["FAKE_AGY_SESSION_STORE"] = str(self.store)
         os.environ["FAKE_AGY_PROMPT_LOG"] = str(self.log)
-        for key in ("FAKE_AGY_LOAD_FAIL", "HERMES_AGY_ACP_REUSE", "HERMES_AGY_ACP_IDLE_SECONDS"):
+        for key in ("FAKE_AGY_LOAD_FAIL", "HERMES_AGY_ACP_REUSE", "HERMES_AGY_ACP_IDLE_SECONDS",
+                    "FAKE_AGY_SESSION_ID", "FAKE_AGY_LOAD_REPLAY"):
             os.environ.pop(key, None)
         self.enterContext(mock.patch.object(m, "_hermes_cache_root", lambda: self.cache_root))
 
@@ -3771,26 +3887,125 @@ class CrossProcessParking(unittest.TestCase):
         self.assertNotIn("Available tools (OpenAI function schema)", prompts[1])
         self.assertNotIn("xproc-user", prompts[1])
 
-    def test_no_adoption_while_the_parking_process_is_alive(self):
+    def test_no_adoption_while_the_parking_client_still_holds_the_session(self):
+        first_client = self._client()
+        second_client = self._client()
+        try:
+            messages, kwargs = self._first_round(first_client)
+            first_session = json.loads(self._record_path().read_text(encoding="utf-8"))["session_id"]
+            os.environ["FAKE_AGY_SESSION_ID"] = "s2"  # agy gives each new session its own id
+            # The record's pid is this very test process and its client is still open: the
+            # session stays exclusively its owner's and the second client pays a full fresh one.
+            completion = second_client.chat.completions.create(messages=messages, **kwargs)
+            self.assertEqual(completion.choices[0].finish_reason, "tool_calls")
+            prompts = self._prompts()
+            self.assertEqual(len(prompts), 2)
+            self.assertIn("xproc-user", prompts[1])
+            self.assertIn("Available tools (OpenAI function schema)", prompts[1])
+            second_session = json.loads(self._record_path().read_text(encoding="utf-8"))["session_id"]
+            self.assertNotEqual(first_session, second_session)
+            # Closing the first client leaves the newer record (another session's) untouched.
+            first_client.close()
+            record = json.loads(self._record_path().read_text(encoding="utf-8"))
+            self.assertEqual((record["session_id"], record["pid"]), (second_session, os.getpid()))
+        finally:
+            first_client.close()
+            second_client.close()
+
+    def test_closed_client_releases_its_record_to_a_later_client_in_the_same_process(self):
         first_client = self._client()
         messages, kwargs = self._first_round(first_client)
+        record = json.loads(self._record_path().read_text(encoding="utf-8"))
+        self.assertEqual(record["pid"], os.getpid())
+        self.assertTrue(m._record_holder_alive(record), "the open client still holds its session")
         first_client.close()
-        self.assertTrue(self._record_path().is_file())
+        # Hermes evicted the agent and closed its client: no one here holds the session any more.
+        self.assertFalse(m._record_holder_alive(record))
+        self.assertEqual(json.loads(self._record_path().read_text(encoding="utf-8")), record,
+                         "closing leaves the record file as it was")
 
         second_client = self._client()
         try:
-            # The record's pid is this very test process: alive, so the session stays
-            # exclusively its owner's and the second client pays a full fresh session.
             completion = second_client.chat.completions.create(messages=messages, **kwargs)
         finally:
             second_client.close()
-        self.assertEqual(completion.choices[0].finish_reason, "tool_calls")
+        self.assertTrue(completion.choices[0].message.content.startswith("STATE "))
         prompts = self._prompts()
         self.assertEqual(len(prompts), 2)
-        self.assertIn("xproc-user", prompts[1])
-        self.assertIn("Available tools (OpenAI function schema)", prompts[1])
-        # And the record is still there for the owner's own later process.
+        self.assertIn("Continue the same Hermes", prompts[1])
+        self.assertIn("xproc-result", prompts[1])
+        self.assertNotIn("xproc-user", prompts[1])
+        # The adopting client parked it again, so it is held once more until that client closed.
         self.assertTrue(self._record_path().is_file())
+        self.assertFalse(m._record_holder_alive(json.loads(self._record_path().read_text(encoding="utf-8"))))
+
+    def test_parking_again_takes_a_session_back_off_the_released_list(self):
+        record = {"pid": os.getpid(), "session_id": "sess-x"}
+        self.addCleanup(m._set_session_released, "sess-x", False)
+        m._set_session_released("sess-x", True)
+        self.assertFalse(m._record_holder_alive(record))
+        m._set_session_released("sess-x", False)
+        self.assertTrue(m._record_holder_alive(record))
+        self.assertFalse(m._record_holder_alive({"pid": True, "session_id": "sess-x"}))
+        self.assertFalse(m._record_holder_alive({"pid": "1", "session_id": "sess-x"}))
+        # Another live process's record is never treated as released.
+        m._set_session_released("sess-x", True)
+        with mock.patch.object(m, "_pid_alive", return_value=True):
+            self.assertTrue(m._record_holder_alive({"pid": os.getpid() + 1, "session_id": "sess-x"}))
+
+    def test_replayed_native_calls_on_session_load_are_not_this_rounds(self):
+        os.environ["FAKE_AGY_LOAD_REPLAY"] = "1"
+        first_client = self._client()
+        messages, kwargs = self._first_round(first_client)
+        first_client.close()
+
+        second_client = self._client()
+        try:
+            with self.assertLogs(m.logger, level="INFO") as logs:
+                completion = second_client.chat.completions.create(messages=messages, **kwargs)
+            follow_up = [*messages, {"role": "assistant", "content": completion.choices[0].message.content},
+                         {"role": "user", "content": "xproc-follow-up"}]
+            second_client.chat.completions.create(messages=follow_up, **kwargs)
+        finally:
+            second_client.close()
+        self.assertFalse(any("native tool" in line for line in logs.output), logs.output)
+        prompts = self._prompts()
+        self.assertEqual(len(prompts), 3)
+        self.assertIn("Continue the same Hermes", prompts[1])
+        self.assertIn("xproc-follow-up", prompts[2])
+        self.assertNotIn("native Antigravity tools (", prompts[2])
+
+    def test_sweep_keeps_a_record_parked_again_while_it_ran(self):
+        first_client = self._client()
+        self._first_round(first_client)
+        first_client.close()
+        path = self._record_path()
+        stale = json.loads(path.read_text(encoding="utf-8"))
+        stale["parked_at"] = time.time() - 10 * m.idle_seconds()
+        path.write_text(json.dumps(stale), encoding="utf-8")
+        fresh = dict(stale, session_id="sess-newer", parked_at=time.time())
+        real_read = m._read_parked_record
+
+        def read_then_park(record_path):
+            record = real_read(record_path)
+            if record_path == path and record == stale:
+                path.write_text(json.dumps(fresh), encoding="utf-8")  # another thread parks now
+            return record
+
+        with mock.patch.object(m, "_read_parked_record", side_effect=read_then_park):
+            m.AgyACPClient(command=sys.executable, args=[FAKE], acp_cwd=self.tmp)._sweep_parked_records()
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8")), fresh)
+        self.assertEqual([p.name for p in path.parent.iterdir() if ".sweep-" in p.name], [])
+
+    def test_sweep_drops_an_expired_record_released_in_this_process(self):
+        first_client = self._client()
+        self._first_round(first_client)
+        first_client.close()
+        record = json.loads(self._record_path().read_text(encoding="utf-8"))
+        record["parked_at"] = time.time() - 10 * m.idle_seconds()
+        self._record_path().write_text(json.dumps(record), encoding="utf-8")
+        m.AgyACPClient(command=sys.executable, args=[FAKE], acp_cwd=self.tmp)._sweep_parked_records()
+        self.assertFalse(self._record_path().exists())
 
     def test_scope_mismatch_never_adopts(self):
         first_client = self._client()

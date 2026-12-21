@@ -17,6 +17,7 @@ with -32002.
 ``FAKE_AGY_ACK_MISSES=N`` answers the first N ACK prompts of part ``FAKE_AGY_ACK_MISS_PART``
 (default 1) with ``FAKE_AGY_ACK_WRONG`` (default ``ACK 10``) instead of the expected ACK, and
 ``FAKE_AGY_LEVEL_LOG`` appends ``{"ack", "thought_level"}`` for every prompt to that file.
+``FAKE_AGY_LOAD_REPLAY=1`` replays a native ``tool_call`` update while answering ``session/load``.
 """
 
 import json
@@ -172,6 +173,13 @@ for line in sys.stdin:
                   "error": {"code": -32002, "message": f"Session not found: {sid}"}})
             continue
         state["session_id"] = sid
+        if os.environ.get("FAKE_AGY_LOAD_REPLAY") == "1":
+            # ACP agents replay the loaded conversation as session/update notifications, earlier
+            # rounds' native tool calls included.
+            replayed = {"sessionUpdate": "tool_call", "toolCallId": "old_native", "title": "manage_task",
+                        "kind": "other", "status": "completed"}
+            send({"jsonrpc": "2.0", "method": "session/update",
+                  "params": {"sessionId": sid, "update": replayed}})
         # Like real agy, the resumed session is served at default model/thought_level/mode:
         # this process's state was never reconfigured.
         send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": sid, "configOptions": options()}})
@@ -403,6 +411,15 @@ for line in sys.stdin:
             outcome = {"fs_error": (fs_reply.get("error") or {}).get("message", ""),
                        "permission": ((permission_reply.get("result") or {}).get("outcome") or {}).get("outcome", "")}
             reply = "STATE " + json.dumps(dict(seen, acp_requests=outcome))
+        elif "NATIVE_TOOL" in text:
+            # The model runs one of agy's own tools (as Claude did with manage_task) before its
+            # Hermes call: agy reports it as a tool_call session update Hermes never answers.
+            native = {"sessionUpdate": "tool_call", "toolCallId": "native_1", "title": "manage_task",
+                      "kind": "other", "status": "completed"}
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "s1", "update": native}})
+            reply = xml_call(tool_call("skills_list", {}, "after_native"))
+        elif "CALL_WITH_ARGS" in text:
+            reply = xml_call(tool_call("skills_list", {"query": "args-marker", "content": "x" * 500}, "with_args"))
         elif "BARE_TOOL" in text:
             payload = json.dumps(tool_call("skills_list", {}, "bare_1"), separators=(",", ":"))
             update("agent_message_chunk", payload[:13])
