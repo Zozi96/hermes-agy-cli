@@ -42,6 +42,7 @@ _CONNECTION_SECONDS = 10
 # How long after a call the batch counts as complete. agy starts a batch only once the model's reply
 # is whole and then sends its calls about 5 ms apart.
 QUIET_SECONDS = 0.25
+IN_FLIGHT_SECONDS = 5.0
 _QUEUED = ("Queued in Hermes. This is not the result: Hermes runs the call after this reply and sends the real "
            "result in the next message. Do not call it again and do not act on this note.")
 _CLOSED = "Not run: Hermes takes tool calls only while it waits for the answer to a request."
@@ -102,7 +103,12 @@ class ToolServer:
     def spec(self) -> dict[str, Any]:
         """This server as an ACP ``mcpServers`` entry."""
         return {"type": "http", "name": SERVER_NAME, "url": f"http://{self._host}/mcp",
-                "headers": [{"name": "Authorization", "value": f"Bearer {self._token}"}]}
+                "headers": [{"name": "Authorization", "value": f"Bearer {self._token}"}],
+                "_meta": {"antigravity": {"forceAllToolsEager": True}}}
+
+    def aliases(self) -> dict[str, str]:
+        """Map shortened MCP wire names back to their original Hermes tool names."""
+        return {wire: orig for wire, orig in self._names.items() if wire != orig}
 
     def offers(self, agy_name: Any) -> bool:
         """Whether *agy_name* is one of these tools as agy names it."""
@@ -150,7 +156,8 @@ class ToolServer:
                 self._timer, on_quiet = None, self._on_quiet
             on_quiet()
 
-        timer = self._timer = threading.Timer(QUIET_SECONDS, fire)
+        delay = max(QUIET_SECONDS, IN_FLIGHT_SECONDS) if self._expected else QUIET_SECONDS
+        timer = self._timer = threading.Timer(delay, fire)
         timer.daemon = True
         timer.start()
 

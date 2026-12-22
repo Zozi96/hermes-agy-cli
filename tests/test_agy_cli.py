@@ -8,6 +8,7 @@ hermes-agent checkout or install dir when it is not importable already:
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import hashlib
 import importlib.util
@@ -378,7 +379,7 @@ class PureHelpers(unittest.TestCase):
 
     def test_normalize_effort(self):
         self.assertEqual([m.normalize_effort(e) for e in ("none", "minimal", "low", "high", "max", "", "weird")],
-                         [None, "low", "low", "high", "xhigh", None, None])
+                         [None, "low", "low", "high", "max", None, None])
 
     def test_merge_part_usage_reports_final_context_and_summed_output(self):
         parts = [
@@ -2928,6 +2929,7 @@ class AccountUsageAndStreamingDecision(unittest.TestCase):
         self.assertNotEqual(other["agy_session_scope"], top_level["agy_session_scope"])
 
     def test_real_agent_perform_api_call_streams_before_completion_with_fake_acp(self):
+        self.addCleanup(setattr, tempfile, "tempdir", tempfile.tempdir)
         module = profile_module()
         home = self.enterContext(tempfile.TemporaryDirectory(ignore_cleanup_errors=True))
         runtime = self.enterContext(tempfile.TemporaryDirectory(ignore_cleanup_errors=True))
@@ -3099,17 +3101,23 @@ class IsolationHygieneAndIntegration(unittest.TestCase):
         self.assertIn("--disable-telemetry", args)
         self.assertIn("--sandbox", args)
         self.assertIn("--include-default-customizations=false", args)
-        self.assertTrue((cache_root / "gemini" / "config" / "agents" / "hermes-bridge.md").is_file())
+        bridge_path = cache_root / "gemini" / "config" / "agents" / "hermes-bridge.md"
+        self.assertTrue(bridge_path.is_file())
+        self.assertIn("excludeDefaultComponents: true", bridge_path.read_text(encoding="utf-8"))
         self.assertEqual(
             json.loads((cache_root / "gemini" / "config" / "mcp_config.json").read_text(encoding="utf-8")),
             {"mcpServers": {}},
         )
         assert app_dir is not None and cli_dir is not None and ws_dir is not None
+        expected_deny = ["read_file(*)", "write_file(*)", "command(*)", "read_url(*)", "execute_url(*)", "download_url(*)"]
         for settings_path in (app_dir / "settings.json", cli_dir / "settings.json"):
             settings = json.loads(settings_path.read_text(encoding="utf-8"))
             self.assertEqual(settings["toolPermission"], "strict")
             self.assertFalse(settings["allowNonWorkspaceAccess"])
             self.assertEqual(settings["permissions"]["allow"], [])
+            self.assertEqual(settings["permissions"]["deny"], expected_deny)
+            self.assertNotIn("mcp(*)", settings["permissions"]["allow"])
+            self.assertNotIn("mcp(*)", settings["permissions"]["deny"])
             self.assertFalse(settings["useG1Credits"])
         self.assertTrue(ws_dir.is_dir())
         if os.name != "nt":
@@ -3662,6 +3670,9 @@ class IsolationHygieneAndIntegration(unittest.TestCase):
             self.assertNotIn(key, env)
         self.assertEqual(env.get("SAFE_VAR"), "keep")
         self.assertEqual(env.get("AGY_CLI_DISABLE_AUTO_UPDATE"), "true")
+        self.assertEqual(env.get("AGY_CLI_AUTO_COMPACT_OVERRIDE"), "95%")
+        with mock.patch.dict(os.environ, {"AGY_CLI_AUTO_COMPACT_OVERRIDE": "80%"}, clear=False):
+            self.assertEqual(m.child_env().get("AGY_CLI_AUTO_COMPACT_OVERRIDE"), "80%")
         # Fail-closed fallback allowlist drops arbitrary unknown variables and AGY_AUTH_COOKIE.
         with mock.patch.dict(os.environ, {
             "PATH": "/usr/bin", "API_SERVER_KEY": "secret", "ARBITRARY_CUSTOM_VAR": "drop-me",
@@ -4538,7 +4549,7 @@ class McpTools(unittest.TestCase):
                          [("acp_call_1", "skills_list", {"n": 1}), ("acp_call_2", self.LONG, {"n": 2})])
         self.assertEqual((choice.finish_reason, choice.message.content), ("tool_calls", "Looking."))
         listed, *events = self._read(self.mcp_log)
-        self.assertEqual((listed["tools"][0], listed["eager"]), ("skills_list", ["hermes"]))
+        self.assertEqual((listed["tools"][0], listed["eager"], listed["force_eager"]), ("skills_list", ["hermes"], True))
         self.assertLessEqual(len(f"mcp_hermes_{listed['tools'][1]}"), 64)
         self.assertEqual([e["outcome"] for e in events if "permission" in e], ["allow", "allow"])
         self.assertEqual({(e["isError"], e["text"]) for e in events if "call" in e}, {(False, _mcp()._QUEUED)})
@@ -4548,11 +4559,12 @@ class McpTools(unittest.TestCase):
         self.assertTrue(completion.choices[0].message.content.startswith("STATE "))
         first, second = self._read(self.log)
         self.assertIn(m._MCP_TOOLS_RULE, first)
+        self.assertIn(f"Shortened MCP tool names: mcp_hermes_{listed['tools'][1]} = {self.LONG}", first)
         for text_bridge in ("Available tools (OpenAI function schema)", "_agy_nonce", "you MUST output tool calls"):
             self.assertNotIn(text_bridge, first)
             self.assertNotIn(text_bridge, second)
         self.assertIn(m._reused_mcp_rules(), second)
-        self.assertIn("Result of Hermes tool skills_list (call id acp_call_1):\nresult-acp_call_1", second)
+        self.assertIn('Result of Hermes tool skills_list (call id acp_call_1) called with {"n": 1}:\nresult-acp_call_1', second)
         self.assertNotIn("mcp-user", second)
         client.close()
         with self.assertRaises(OSError):
@@ -4563,7 +4575,28 @@ class McpTools(unittest.TestCase):
             messages=[{"role": "user", "content": "MCP_CALLS"}], stream=True, **self.kwargs))
         deltas = [c.choices[0].delta for c in chunks if c.choices]
         self.assertEqual("".join(d.content or "" for d in deltas), "Looking. ")
+        reasoning = "".join(getattr(d, "reasoning_content", None) or "" for d in deltas)
+        self.assertNotIn("reacting in thought", reasoning)
         self.assertEqual([c.function.name for d in deltas for c in d.tool_calls or []], ["skills_list", self.LONG])
+
+    def test_mcp_in_flight_delay_completes_both_calls(self):
+        os.environ["FAKE_AGY_MCP_DELAY"] = "0.4"
+        client = self._client()
+        completion, _ = self._first_round(client, "MCP_CALLS")
+        self.assertEqual([c.function.name for c in completion.choices[0].message.tool_calls], ["skills_list", self.LONG])
+
+    def test_mcp_native_tool_notice_uses_mcp_guidance(self):
+        notice = m._native_tools_notice(["manage_task"], mcp=True)
+        self.assertIn("mcp_hermes_*", notice)
+        self.assertIn("never write <tool_call> blocks", notice)
+        client = self._client()
+        with self.assertLogs(m.logger, level="WARNING") as logs:
+            _, messages = self._first_round(client, "MCP_CALLS MCP_NATIVE_TOOL")
+        self.assertIn("manage_task", "\n".join(logs.output))
+        client.chat.completions.create(messages=messages, **self.kwargs)
+        second = self._read(self.log)[1]
+        self.assertIn("mcp_hermes_*", second)
+        self.assertIn("never write <tool_call> blocks", second)
 
     def test_text_markup_never_runs_and_foreign_tools_are_refused(self):
         client = self._client()
@@ -4720,6 +4753,7 @@ class McpTools(unittest.TestCase):
         self.assertEqual(args[args.index("--agent") + 1], "hermes-bridge-mcp")
         text = (root / "gemini" / "config" / "agents" / "hermes-bridge-mcp.md").read_text(encoding="utf-8")
         self.assertIn("tools: []", text)
+        self.assertIn("excludeDefaultComponents: true", text)
         self.assertNotIn("<tool_call>", text)
 
 
@@ -4824,6 +4858,244 @@ class SharedLogin(unittest.TestCase):
         with self.assertRaises(OSError):  # an error of the start itself is not taken for a lock problem
             with m._startup_turn():
                 raise OSError("start failed")
+
+
+class V161Improvements(unittest.TestCase):
+    """Tests for agy 1.5.23-1.6.1 integration improvements."""
+
+    def setUp(self):
+        self.tmp = self.enterContext(tempfile.TemporaryDirectory(ignore_cleanup_errors=True))
+        self.store = Path(self.tmp) / "sessions.json"
+        self.fork_log = Path(self.tmp) / "forks.jsonl"
+        self.prompt_log = Path(self.tmp) / "prompts.jsonl"
+        self.cache_root = Path(self.tmp) / "cache-root"
+        self.enterContext(mock.patch.object(m, "_hermes_cache_root", lambda: self.cache_root))
+        self.enterContext(mock.patch.dict(os.environ, {
+            "FAKE_AGY_SESSION_STORE": str(self.store),
+            "FAKE_AGY_FORK_LOG": str(self.fork_log),
+            "FAKE_AGY_PROMPT_LOG": str(self.prompt_log),
+            "OPENAI_API_KEY": "sk-test-not-real",
+        }))
+        m.clear_model_context_cache()
+        self.addCleanup(m.clear_model_context_cache)
+
+    def _client(self):
+        client = m.AgyACPClient(command=sys.executable, args=[FAKE], acp_cwd=self.tmp)
+        self.addCleanup(client.close)
+        return client
+
+    def _read_jsonl(self, path):
+        return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()] if path.exists() else []
+
+    def _state(self, completion):
+        return json.loads(completion.choices[0].message.content[len("STATE "):])
+
+    def test_max_effort_passes_through_when_offered_and_clamps_to_xhigh_without_warning(self):
+        with mock.patch.dict(os.environ, {"FAKE_AGY_THOUGHT_LEVELS": "low,medium,high,xhigh,max"}):
+            with self.assertNoLogs(m.logger, level="WARNING"):
+                c1 = self._client().chat.completions.create(
+                    model="gemini-4-neon", reasoning_effort="max",
+                    messages=[{"role": "user", "content": "hi"}], timeout=30)
+            self.assertEqual(self._state(c1)["thought_level"], "max")
+        with mock.patch.dict(os.environ, {"FAKE_AGY_THOUGHT_LEVELS": "low,medium,high,xhigh"}):
+            with self.assertNoLogs(m.logger, level="WARNING"):
+                c2 = self._client().chat.completions.create(
+                    model="gemini-4-neon", reasoning_effort="max",
+                    messages=[{"role": "user", "content": "hi"}], timeout=30)
+            self.assertEqual(self._state(c2)["thought_level"], "xhigh")
+
+    def test_usage_update_caches_context_length_per_home_and_clears_on_invalidate(self):
+        profile = profile_module().agy_cli
+        home_a = str(Path(self.tmp) / "home-a")
+        home_b = str(Path(self.tmp) / "home-b")
+        with mock.patch.dict(os.environ, {"FAKE_AGY_USAGE_SIZE": "262144"}), \
+                mock.patch.object(m, "_real_home", return_value=home_a):
+            self._client().chat.completions.create(
+                model="gemini-4-neon", messages=[{"role": "user", "content": "hi"}], timeout=30)
+            self.assertEqual(profile.get_model_context_length("gemini-4-neon"), 262144)
+            self.assertEqual(profile.get_model_context_length("gemini-4-neon-high"), 262144)
+        with mock.patch.object(m, "_real_home", return_value=home_b):
+            self.assertEqual(profile.get_model_context_length("gemini-4-neon"), 1_048_576)
+        with mock.patch.object(m, "_real_home", return_value=home_a):
+            profile.invalidate_catalog_cache()
+            self.assertEqual(profile.get_model_context_length("gemini-4-neon"), 1_048_576)
+
+    def test_classify_agy_error_covers_new_retryable_and_non_retryable_quota_phrases(self):
+        for msg in (
+            "non_retryable_quota_exceeded",
+            "Third-party quota reached for this account",
+            "Out of AI credits",
+        ):
+            with self.subTest(non_retryable=msg):
+                verdict = m.classify_agy_error(RuntimeError(msg), model="gemini-4-neon")
+                self.assertEqual((verdict["reason"], verdict["retryable"], verdict["should_fallback"]),
+                                 ("rate_limit", False, True))
+        by_code = m.classify_agy_error(RuntimeError("stopped"), error_code="non_retryable_quota_exceeded")
+        self.assertEqual((by_code["reason"], by_code["retryable"]), ("rate_limit", False))
+        for msg in (
+            "Quota reached for this model",
+            "Quota limit reached",
+            "Model quota reached",
+            "Usage limit reached",
+            "You hit your 5-hour usage limit",
+        ):
+            with self.subTest(retryable=msg):
+                verdict = m.classify_agy_error(RuntimeError(msg), model="gemini-4-neon")
+                self.assertEqual((verdict["reason"], verdict["retryable"], verdict["should_fallback"]),
+                                 ("rate_limit", True, True))
+
+    def test_audio_and_pdf_forwarded_on_fresh_and_reused_sessions(self):
+        wav_b64 = base64.b64encode(b"RIFF\x00\x00\x00\x00WAVEfmt ").decode("ascii")
+        pdf_b64 = base64.b64encode(b"%PDF-1.4\nhello\n%%EOF").decode("ascii")
+        media_msg = {"role": "user", "content": [
+            {"type": "text", "text": "inspect media"},
+            {"type": "input_audio", "input_audio": {"data": wav_b64, "format": "wav"}},
+            {"type": "file", "file": {"filename": "../report.pdf", "file_data": f"data:application/pdf;base64,{pdf_b64}"}},
+        ]}
+        with mock.patch.dict(os.environ, {"FAKE_AGY_AUDIO": "1"}):
+            c_fresh = self._client()
+            st1 = self._state(c_fresh.chat.completions.create(
+                model="gemini-4-neon", messages=[media_msg], timeout=30, agy_session_scope="media-fresh"))
+            self.assertEqual(st1["audio"], [{"mimeType": "audio/wav", "bytes": len(wav_b64)}])
+            self.assertEqual(st1["resources"], [{"uri": "attachment://hermes/report.pdf",
+                                                 "mimeType": "application/pdf", "bytes": len(pdf_b64)}])
+
+            # Turn 1 text-only, Turn 2 with audio/PDF on the reused session must preserve promptCapabilities.
+            c_reuse = self._client()
+            u1 = {"role": "user", "content": "text turn 1"}
+            r1 = c_reuse.chat.completions.create(
+                model="gemini-4-neon", messages=[u1], timeout=30, agy_session_scope="media-reuse")
+            r2 = c_reuse.chat.completions.create(
+                model="gemini-4-neon",
+                messages=[u1, CrossProcessParking._assistant_row(r1), media_msg],
+                timeout=30, agy_session_scope="media-reuse")
+            st2 = self._state(r2)
+            self.assertEqual(st2["prompts"], 2)
+            self.assertEqual(st2["audio"], [{"mimeType": "audio/wav", "bytes": len(wav_b64)}])
+            self.assertEqual(st2["resources"], [{"uri": "attachment://hermes/report.pdf",
+                                                 "mimeType": "application/pdf", "bytes": len(pdf_b64)}])
+
+    def test_audio_and_pdf_reject_invalid_or_oversized_and_skip_without_capability(self):
+        big_audio = base64.b64encode(b"a" * (m._MAX_AUDIO_BYTES + 16)).decode("ascii")
+        big_pdf = base64.b64encode(b"%PDF-1.4" + b"0" * (m._MAX_PDF_BYTES + 16)).decode("ascii")
+        bad_parts = [
+            {"type": "input_audio", "input_audio": {"data": "not-base64!!!", "format": "wav"}},
+            {"type": "input_audio", "input_audio": {"data": big_audio, "format": "wav"}},
+            {"type": "file", "file": {"filename": "bad.pdf", "file_data": base64.b64encode(b"not a pdf").decode("ascii")}},
+            {"type": "file", "file": {"filename": "big.pdf", "file_data": big_pdf}},
+        ]
+        rewritten, imgs, auds, res = m._extract_media([{"role": "user", "content": bad_parts}])
+        self.assertEqual((imgs, auds, res), ([], [], []))
+        joined = " ".join(rewritten[0]["content"])
+        self.assertIn("could not be attached", joined)
+
+        wav_b64 = base64.b64encode(b"RIFF\x00\x00\x00\x00WAVEfmt ").decode("ascii")
+        pdf_b64 = base64.b64encode(b"%PDF-1.4\nhello").decode("ascii")
+        msg = {"role": "user", "content": [
+            {"type": "text", "text": "media without cap"},
+            {"type": "input_audio", "input_audio": {"data": wav_b64, "format": "wav"}},
+            {"type": "file", "file": {"filename": "doc.pdf", "file_data": pdf_b64}},
+        ]}
+        with self.assertLogs(m.logger, level="WARNING") as logs:
+            st = self._state(self._client().chat.completions.create(
+                model="gemini-4-neon", messages=[msg], timeout=30))
+        self.assertEqual((st["audio"], st["resources"]), ([], []))
+        log_text = "\n".join(logs.output)
+        self.assertIn("promptCapabilities.audio", log_text)
+        self.assertIn("multimodal resource support", log_text)
+
+    def test_session_fork_cross_scope_preserves_source_record(self):
+        with mock.patch.dict(os.environ, {"FAKE_AGY_FORK": "1", "FAKE_AGY_SESSION_ID": "src_cross"}):
+            c1 = self._client()
+            u1 = {"role": "user", "content": "shared root"}
+            r1 = c1.chat.completions.create(model="gemini-4-neon", messages=[u1], timeout=30, agy_session_scope="main")
+            a1 = CrossProcessParking._assistant_row(r1)
+            src_record_path = m._parked_record_path("main")
+            before_record = json.loads(src_record_path.read_text(encoding="utf-8"))
+            # In-process cross-scope fork from live parked session.
+            r_branch = c1.chat.completions.create(
+                model="gemini-4-neon", messages=[u1, a1, {"role": "user", "content": "branch in-proc"}],
+                timeout=30, agy_session_scope="branch-1")
+            self.assertEqual(self._state(r_branch)["session_id"], "src_cross_fork_2")
+            self.assertEqual(json.loads(src_record_path.read_text(encoding="utf-8")), before_record)
+            c1.close()
+
+            # Cross-process cross-scope fork from released on-disk record.
+            released_record = json.loads(src_record_path.read_text(encoding="utf-8"))
+            c2 = self._client()
+            r_xproc = c2.chat.completions.create(
+                model="gemini-4-neon", messages=[u1, a1, {"role": "user", "content": "branch xproc"}],
+                timeout=30, agy_session_scope="branch-2")
+            self.assertTrue(self._state(r_xproc)["session_id"].startswith("src_cross_fork_"))
+            self.assertEqual(json.loads(src_record_path.read_text(encoding="utf-8")), released_record)
+            forks = self._read_jsonl(self.fork_log)
+            self.assertEqual([f["fork_from"] for f in forks], ["src_cross", "src_cross"])
+            self.assertEqual([f["fork_meta"] for f in forks], [None, None])
+
+    def test_session_fork_same_scope_rewind_in_process_and_cross_process(self):
+        with mock.patch.dict(os.environ, {"FAKE_AGY_FORK": "1", "FAKE_AGY_SESSION_ID": "src_rw"}):
+            c1 = self._client()
+            u1 = {"role": "user", "content": "turn 1"}
+            r1 = c1.chat.completions.create(model="gemini-4-neon", messages=[u1], timeout=30, agy_session_scope="rw")
+            a1 = CrossProcessParking._assistant_row(r1)
+            u2 = {"role": "user", "content": "turn 2"}
+            r2 = c1.chat.completions.create(
+                model="gemini-4-neon", messages=[u1, a1, u2], timeout=30, agy_session_scope="rw")
+            a2 = CrossProcessParking._assistant_row(r2)
+            # Rewind in-process to after turn 1 (messageId msg_1).
+            r_rw1 = c1.chat.completions.create(
+                model="gemini-4-neon", messages=[u1, a1, {"role": "user", "content": "turn 2 edited"}],
+                timeout=30, agy_session_scope="rw")
+            self.assertEqual(self._state(r_rw1)["session_id"], "src_rw_fork_2")
+            forks = self._read_jsonl(self.fork_log)
+            self.assertEqual(forks[-1]["fork_from"], "src_rw")
+            self.assertEqual(forks[-1]["fork_meta"], {"version": 1, "messageId": "msg_1"})
+            c1.close()
+
+            # Now test cross-process same-scope rewind after closing a client that parked turn 2.
+            with mock.patch.dict(os.environ, {"FAKE_AGY_SESSION_ID": "src_rw_xp"}):
+                c2 = self._client()
+                xp_r1 = c2.chat.completions.create(
+                    model="gemini-4-neon", messages=[u1], timeout=30, agy_session_scope="rw-xp")
+                xp_a1 = CrossProcessParking._assistant_row(xp_r1)
+                c2.chat.completions.create(
+                    model="gemini-4-neon", messages=[u1, xp_a1, u2], timeout=30, agy_session_scope="rw-xp")
+                c2.close()
+                c3 = self._client()
+                xp_rw = c3.chat.completions.create(
+                    model="gemini-4-neon", messages=[u1, xp_a1, {"role": "user", "content": "turn 2 xproc edit"}],
+                    timeout=30, agy_session_scope="rw-xp")
+                self.assertTrue(self._state(xp_rw)["session_id"].startswith("src_rw_xp_fork_"))
+                forks = self._read_jsonl(self.fork_log)
+                self.assertEqual(forks[-1]["fork_from"], "src_rw_xp")
+                self.assertEqual(forks[-1]["fork_meta"], {"version": 1, "messageId": "msg_1"})
+            self.assertIsNotNone(a2)
+
+    def test_session_fork_falls_back_when_unsupported_or_failing(self):
+        # Unsupported (FAKE_AGY_FORK unset): falls back to fresh session without calling session/fork.
+        c1 = self._client()
+        u1 = {"role": "user", "content": "shared"}
+        r1 = c1.chat.completions.create(model="gemini-4-neon", messages=[u1], timeout=30, agy_session_scope="nofork")
+        a1 = CrossProcessParking._assistant_row(r1)
+        with mock.patch.dict(os.environ, {"FAKE_AGY_SESSION_ID": "fresh_no_fork"}):
+            r_b = c1.chat.completions.create(
+                model="gemini-4-neon", messages=[u1, a1, {"role": "user", "content": "branch"}],
+                timeout=30, agy_session_scope="nofork-b")
+        self.assertEqual(self._state(r_b)["session_id"], "fresh_no_fork")
+        self.assertEqual(self._read_jsonl(self.fork_log), [])
+        c1.close()
+
+        # Supported but fails (FAKE_AGY_FORK_FAIL=1): gracefully falls back to fresh session.
+        with mock.patch.dict(os.environ, {"FAKE_AGY_FORK": "1", "FAKE_AGY_FORK_FAIL": "1",
+                                          "FAKE_AGY_SESSION_ID": "src_fail"}):
+            c2 = self._client()
+            r2 = c2.chat.completions.create(model="gemini-4-neon", messages=[u1], timeout=30, agy_session_scope="fail")
+            a2 = CrossProcessParking._assistant_row(r2)
+            with mock.patch.dict(os.environ, {"FAKE_AGY_SESSION_ID": "fresh_after_fail"}):
+                r_fb = c2.chat.completions.create(
+                    model="gemini-4-neon", messages=[u1, a2, {"role": "user", "content": "branch"}],
+                    timeout=30, agy_session_scope="fail-b")
+            self.assertEqual(self._state(r_fb)["session_id"], "fresh_after_fail")
 
 
 if __name__ == "__main__":

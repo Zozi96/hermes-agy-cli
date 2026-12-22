@@ -124,7 +124,12 @@ class AgyACPProfile(ProviderProfile):
         return {}, top_level
 
     def get_model_context_length(self, model: str) -> int | None:
+        from .agy_acp_client import cached_model_context_length
+
         text = str(model or "")
+        cached = cached_model_context_length(text)
+        if cached is not None:
+            return cached
         return next((size for prefix, size in _CONTEXT if text.startswith(prefix)), None)
 
     def setup_status(self, **kwargs: Any) -> dict[str, Any]:
@@ -176,9 +181,12 @@ class AgyACPProfile(ProviderProfile):
                                   command=creds.get("command"), args=creds.get("args"))
 
     def invalidate_catalog_cache(self) -> None:
+        from .agy_acp_client import clear_model_context_cache
+
         with self._probe_lock:
             self._models_cache.clear()
             self._status_cache.clear()
+        clear_model_context_cache()
 
     def discover_models(self, **kwargs: Any) -> list[dict[str, Any]] | None:
         from .agy_acp_client import _real_home

@@ -94,7 +94,7 @@ from ._agy_envelope import (
     _strip_leaked_envelope,
     _strip_leaked_envelopes,
 )
-from ._agy_mcp import ToolServer, fits as _tools_fit_mcp
+from ._agy_mcp import TOOL_PREFIX, ToolServer, fits as _tools_fit_mcp
 from ._agy_toolcalls import (
     _BARE_TOOL,
     _BARE_TOOL_HEAD,
@@ -156,8 +156,8 @@ logger = logging.getLogger(__name__)
 IS_WINDOWS = os.name == "nt"
 AGY_MARKER_BASE_URL = "process://agy-cli"
 AGY_PLACEHOLDER_MODEL = "agy-cli"
-# thought_level values advertised by agy 1.5.31, weakest first.
-AGY_EFFORTS = ("low", "medium", "high", "xhigh")
+# thought_level values advertised by agy ACP (1.5.31+ / 1.6.x), weakest first.
+AGY_EFFORTS = ("low", "medium", "high", "xhigh", "max")
 # Hermes effort ladder, weakest first; anything outside agy's set clamps to the nearest agy level.
 _HERMES_LADDER = ("minimal", "low", "medium", "high", "xhigh", "max")
 _EFFORT_SUFFIXES = tuple(sorted(AGY_EFFORTS, key=len, reverse=True))  # "-xhigh" before "-high"
@@ -196,6 +196,7 @@ _STARTUP_TURN_SECONDS = 15.0
 _MCP_CONNECT_SECONDS = 10.0
 # Parked sessions kept per client, one per session scope; the least recently parked is evicted.
 _PARK_POOL_SIZE = 4
+_MAX_FORK_POINTS = 32
 _REUSE_OFF = {"0", "false", "no", "off"}
 _ISOLATE_OFF = _REUSE_OFF
 _KEEP_HISTORY_ON = {"1", "true", "yes", "on"}
@@ -279,6 +280,7 @@ _BRIDGE_AGENT_MD = (
     "name: hermes-bridge\n"
     "description: Hermes Agent ACP bridge\n"
     "tools: []\n"
+    "excludeDefaultComponents: true\n"
     "mainAgent: true\n"
     "subagent: false\n"
     "---\n"
@@ -295,6 +297,7 @@ _BRIDGE_MCP_AGENT_MD = (
     f"name: {_MANAGED_MCP_AGENT_NAME}\n"
     "description: Hermes Agent ACP bridge with Hermes tools over MCP\n"
     "tools: []\n"
+    "excludeDefaultComponents: true\n"
     "mainAgent: true\n"
     "subagent: false\n"
     "---\n"
@@ -308,7 +311,17 @@ _STRICT_SETTINGS = {
     "agentMode": "default",
     "toolPermission": "strict",
     "allowNonWorkspaceAccess": False,
-    "permissions": {"allow": []},
+    "permissions": {
+        "allow": [],
+        "deny": [
+            "read_file(*)",
+            "write_file(*)",
+            "command(*)",
+            "read_url(*)",
+            "execute_url(*)",
+            "download_url(*)",
+        ],
+    },
     "useG1Credits": False,
 }
 
@@ -317,6 +330,8 @@ _ISOLATED_FS_LOCK = threading.Lock()
 _PB_SUMMARY_LOCK = threading.Lock()
 _LAST_USAGE_LOCK = threading.Lock()
 _LAST_USAGE_CACHE: dict[str, tuple[float, Any]] = {}
+_MODEL_CONTEXT_LOCK = threading.Lock()
+_MODEL_CONTEXT_CACHE: dict[tuple[str, str], int] = {}
 
 
 @dataclass
@@ -350,6 +365,8 @@ class _Continuation:
     interrupted: bool = False
     # Set when Hermes' tools reach this session over MCP instead of as <tool_call> text.
     tool_server: ToolServer | None = None
+    agent_capabilities: dict[str, Any] = field(default_factory=dict)
+    fork_points: tuple[tuple[int, str], ...] = ()
 
 
 @dataclass
@@ -374,6 +391,11 @@ class _Turn:
     setup_ok: bool = True
     streamed_content: list[str] = field(default_factory=list)
     images: list[dict[str, str]] = field(default_factory=list)
+    audio: list[dict[str, str]] = field(default_factory=list)
+    resources: list[dict[str, Any]] = field(default_factory=list)
+    agent_capabilities: dict[str, Any] = field(default_factory=dict)
+    last_message_id: str = ""
+    missed_adopted: tuple[_Continuation, bool] | None = None
     tail_roles: tuple[str, ...] = ()
     managed_app_data_dir: Path | None = None
     spawn_cwd: str = ""
@@ -531,9 +553,50 @@ def normalize_effort(effort: str | None) -> str | None:
         return text
     if text == "minimal":
         return "low"
-    if text == "max":
+    return None
+
+
+def _select_thought_level(effort: str | None, levels: list[str]) -> str | None:
+    """Pick the offered ``thought_level`` for *effort*, clamping ``max`` to ``xhigh`` when needed."""
+    if not effort or not levels:
+        return None
+    if effort in levels:
+        return effort
+    if effort == "max" and "xhigh" in levels:
         return "xhigh"
     return None
+
+
+def _canonical_context_model(model: str | None) -> str:
+    text = str(model or "").strip().lower()
+    if not text or text == AGY_PLACEHOLDER_MODEL:
+        return ""
+    for suffix in _EFFORT_SUFFIXES:
+        if text.endswith(f"-{suffix}") and len(text) > len(suffix) + 1:
+            return text[: -len(suffix) - 1]
+    return text
+
+
+def record_model_context_size(model: str | None, size: Any, *, home: str | None = None) -> None:
+    key = _canonical_context_model(model)
+    val = _token_count(size)
+    if not key or val is None or val < 1024:
+        return
+    with _MODEL_CONTEXT_LOCK:
+        _MODEL_CONTEXT_CACHE[(home or _real_home(), key)] = val
+
+
+def cached_model_context_length(model: str | None, *, home: str | None = None) -> int | None:
+    key = _canonical_context_model(model)
+    if not key:
+        return None
+    with _MODEL_CONTEXT_LOCK:
+        return _MODEL_CONTEXT_CACHE.get((home or _real_home(), key))
+
+
+def clear_model_context_cache() -> None:
+    with _MODEL_CONTEXT_LOCK:
+        _MODEL_CONTEXT_CACHE.clear()
 
 
 def split_model_id(model: str | None, family_ids: list[str]) -> tuple[str | None, str | None]:
@@ -948,6 +1011,182 @@ def _extract_images(
     return rewritten, images
 
 
+_AUDIO_FORMAT_MIMES = {
+    "wav": "audio/wav",
+    "mp3": "audio/mpeg",
+    "mpeg": "audio/mpeg",
+    "ogg": "audio/ogg",
+    "flac": "audio/flac",
+    "m4a": "audio/mp4",
+    "mp4": "audio/mp4",
+    "webm": "audio/webm",
+    "aac": "audio/aac",
+}
+_ALLOWED_AUDIO_MIMES = frozenset(_AUDIO_FORMAT_MIMES.values())
+_MAX_AUDIO_BYTES = 10 * 1024 * 1024
+_MAX_AUDIO_PER_TURN = 5
+_MAX_TOTAL_AUDIO_BYTES = 20 * 1024 * 1024
+_MAX_PDF_BYTES = 10 * 1024 * 1024
+_MAX_PDFS_PER_TURN = 5
+_MAX_TOTAL_PDF_BYTES = 20 * 1024 * 1024
+_DATA_PREFIX_RE = re.compile(r"^data:([^;,]+);base64$", re.IGNORECASE)
+
+
+def _decode_strict_base64(raw: str, *, max_bytes: int) -> tuple[bytes, str] | None:
+    if not isinstance(raw, str):
+        return None
+    compact = "".join(raw.split())
+    if not compact or max_bytes <= 0 or (len(compact) * 3) // 4 > max_bytes + 3:
+        return None
+    try:
+        decoded = base64.b64decode(compact, validate=True)
+    except (binascii.Error, ValueError):
+        return None
+    if not decoded or len(decoded) > max_bytes:
+        return None
+    return decoded, base64.b64encode(decoded).decode("ascii")
+
+
+def _decode_audio_part(item: dict[str, Any], *, max_bytes: int) -> tuple[str, str, int] | None:
+    """Return ``(mime_type, base64_data, raw_bytes)`` for an ``input_audio`` or ``audio`` content part."""
+    part_type = item.get("type")
+    if part_type == "input_audio":
+        spec = item.get("input_audio")
+        if not isinstance(spec, dict):
+            return None
+    elif part_type == "audio":
+        nested = item.get("audio")
+        spec = nested if isinstance(nested, dict) else item
+    else:
+        return None
+    raw_data = spec.get("data")
+    if not isinstance(raw_data, str) or not raw_data.strip():
+        return None
+    raw_data = raw_data.strip()
+    mime = ""
+    if raw_data[:5].lower() == "data:":
+        header, sep, body = raw_data.partition(",")
+        if not sep:
+            return None
+        match = _DATA_PREFIX_RE.match(header)
+        if not match:
+            return None
+        mime = match.group(1).strip().lower()
+        if mime == "audio/mp3":
+            mime = "audio/mpeg"
+        raw_data = body
+    if not mime:
+        raw_mime = spec.get("mimeType") or spec.get("mime_type")
+        if isinstance(raw_mime, str) and raw_mime.strip():
+            candidate = raw_mime.split(";", 1)[0].strip().lower()
+            mime = "audio/mpeg" if candidate == "audio/mp3" else candidate
+        else:
+            fmt = str(spec.get("format") or "").strip().lower().lstrip(".")
+            mime = _AUDIO_FORMAT_MIMES.get(fmt, "")
+    if mime not in _ALLOWED_AUDIO_MIMES:
+        return None
+    limit = min(max(int(max_bytes), 0), _MAX_AUDIO_BYTES)
+    parsed = _decode_strict_base64(raw_data, max_bytes=limit)
+    if parsed is None:
+        return None
+    decoded, clean_b64 = parsed
+    return mime, clean_b64, len(decoded)
+
+
+def _decode_pdf_part(item: dict[str, Any], *, max_bytes: int) -> tuple[str, str, int] | None:
+    """Return ``(safe_filename, base64_data, raw_bytes)`` for a PDF ``file`` content part."""
+    if item.get("type") != "file":
+        return None
+    spec = item.get("file")
+    if not isinstance(spec, dict):
+        return None
+    raw_data = spec.get("file_data")
+    if not isinstance(raw_data, str) or not raw_data.strip():
+        return None
+    raw_data = raw_data.strip()
+    if raw_data[:5].lower() == "data:":
+        header, sep, body = raw_data.partition(",")
+        if not sep:
+            return None
+        match = _DATA_PREFIX_RE.match(header)
+        if not match or match.group(1).strip().lower() != "application/pdf":
+            return None
+        raw_data = body
+    limit = min(max(int(max_bytes), 0), _MAX_PDF_BYTES)
+    parsed = _decode_strict_base64(raw_data, max_bytes=limit)
+    if parsed is None:
+        return None
+    decoded, clean_b64 = parsed
+    if not decoded.startswith(b"%PDF-"):
+        return None
+    raw_name = str(spec.get("filename") or "").strip()
+    basename = os.path.basename(raw_name.replace("\\", "/")) if raw_name else ""
+    safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", basename)[:64] if basename else "document.pdf"
+    if not safe_name.lower().endswith(".pdf"):
+        safe_name = (safe_name[:60] or "document") + ".pdf"
+    if safe_name in (".pdf", "..pdf"):
+        safe_name = "document.pdf"
+    return safe_name, clean_b64, len(decoded)
+
+
+def _extract_media(
+    messages: list[dict[str, Any]], *, deadline: float | None = None,
+    cancel_check: Callable[[], bool] | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, str]], list[dict[str, str]], list[dict[str, Any]]]:
+    """Pull images, audio clips, and PDFs into ACP prompt blocks without mutating caller messages."""
+    rewritten, images = _extract_images(messages, deadline=deadline, cancel_check=cancel_check)
+    final_messages: list[dict[str, Any]] = []
+    audio_blocks: list[dict[str, str]] = []
+    resource_blocks: list[dict[str, Any]] = []
+    audio_ordinal = 0
+    audio_total = 0
+    pdf_ordinal = 0
+    pdf_total = 0
+    for message in rewritten:
+        content = message.get("content")
+        if not isinstance(content, list):
+            final_messages.append(message)
+            continue
+        changed = False
+        new_parts: list[Any] = []
+        for item in content:
+            if isinstance(item, dict) and item.get("type") in ("input_audio", "audio"):
+                changed = True
+                audio_ordinal += 1
+                remaining = _MAX_TOTAL_AUDIO_BYTES - audio_total
+                if audio_ordinal > _MAX_AUDIO_PER_TURN or remaining <= 0:
+                    new_parts.append(f"[audio {audio_ordinal} skipped: per-turn audio limit reached]")
+                    continue
+                decoded_audio = _decode_audio_part(item, max_bytes=remaining)
+                if decoded_audio is not None:
+                    mime, data, size = decoded_audio
+                    audio_blocks.append({"type": "audio", "mimeType": mime, "data": data})
+                    audio_total += size
+                    new_parts.append(f"[audio {audio_ordinal} attached]")
+                else:
+                    new_parts.append(f"[audio {audio_ordinal} could not be attached]")
+            elif isinstance(item, dict) and item.get("type") == "file":
+                changed = True
+                pdf_ordinal += 1
+                remaining = _MAX_TOTAL_PDF_BYTES - pdf_total
+                if pdf_ordinal > _MAX_PDFS_PER_TURN or remaining <= 0:
+                    new_parts.append(f"[document {pdf_ordinal} skipped: per-turn document limit reached]")
+                    continue
+                decoded_pdf = _decode_pdf_part(item, max_bytes=remaining)
+                if decoded_pdf is not None:
+                    safe_name, data, size = decoded_pdf
+                    resource_blocks.append({"type": "resource", "resource": {
+                        "uri": f"attachment://hermes/{safe_name}", "mimeType": "application/pdf", "blob": data}})
+                    pdf_total += size
+                    new_parts.append(f"[document {pdf_ordinal} attached]")
+                else:
+                    new_parts.append(f"[document {pdf_ordinal} could not be attached]")
+            else:
+                new_parts.append(item)
+        final_messages.append({**message, "content": new_parts} if changed else message)
+    return final_messages, images, audio_blocks, resource_blocks
+
+
 def _mark_capped(call: Any, dropped: int) -> None:
     """Tag the last kept call id with how many calls the cap dropped after it (read back by
     :func:`_project_tool_results`). The id stays within ``_MAX_CALL_ID_CHARS``."""
@@ -1107,12 +1346,14 @@ def _with_tool_guidance(header: str, tools: frozenset[str], nonce: str = "", rul
     return header + "\n\n" + guidance
 
 
-def _native_tools_notice(names: list[str]) -> str:
+def _native_tools_notice(names: list[str], *, mcp: bool = False) -> str:
     """Tell the session, once, that its last round ran native agy tools Hermes never saw."""
     listed = ", ".join(sorted(set(names)))[:200]
+    instruction = ("Use only the mcp_hermes_* tools and never write <tool_call> blocks."
+                   if mcp else "Use only Hermes <tool_call> blocks.")
     return (f"[agy-cli: your previous reply ran native Antigravity tools ({listed}). They are not "
             "Hermes tools: Hermes never sees them and each one costs an extra model call. "
-            "Use only Hermes <tool_call> blocks.]")
+            f"{instruction}]")
 
 
 _INTERRUPTED_NOTICE = (
@@ -1223,6 +1464,8 @@ def child_env() -> dict[str, str]:
 
         apply_subprocess_home_env(env)
     env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
+    compact_override = os.environ.get("AGY_CLI_AUTO_COMPACT_OVERRIDE", "").strip()
+    env.setdefault("AGY_CLI_AUTO_COMPACT_OVERRIDE", compact_override or "95%")
     return env
 
 
@@ -2095,12 +2338,20 @@ def classify_agy_error(
     """Provider-scoped error classifier for ``agy-cli``."""
     text = (message or str(error or "")).lower()
     code_text = str(error_code or "").strip().lower()
-    if (status_code == 429 or code_text in ("429", "resource_exhausted", "rate_limit_exceeded")):
-        verdict: dict[str, Any] = {"reason": "rate_limit", "retryable": True, "should_fallback": True}
+
+    def _rate_limit(*, retryable: bool) -> dict[str, Any]:
+        verdict: dict[str, Any] = {"reason": "rate_limit", "retryable": retryable, "should_fallback": True}
         reset_ts = _reset_at_for_model(peek_cached_agy_usage(), model)
         if reset_ts is not None and reset_ts > time.time():
             verdict["error_context"] = {"reset_at": reset_ts}
         return verdict
+
+    if code_text == "non_retryable_quota_exceeded" or any(phrase in text for phrase in (
+        "non_retryable_quota_exceeded", "third-party quota reached", "out of ai credits",
+    )):
+        return _rate_limit(retryable=False)
+    if status_code == 429 or code_text in ("429", "resource_exhausted", "rate_limit_exceeded"):
+        return _rate_limit(retryable=True)
     if not text:
         return None
     if any(phrase in text for phrase in (
@@ -2118,15 +2369,13 @@ def classify_agy_error(
         return {"reason": "auth", "retryable": False, "should_fallback": True}
     if (any(phrase in text for phrase in (
                 "resource_exhausted", "resource exhausted", "quota exceeded",
+                "quota reached", "quota limit reached", "model quota reached",
+                "usage limit reached", "5-hour usage limit",
                 "exhausted your capacity", "capacity exhausted", "model_capacity_exhausted",
                 "rate limit", "too many requests",
             ))
             or re.search(r"\b(?:http|status|code|error)[\s:=]*429\b", text)):
-        verdict = {"reason": "rate_limit", "retryable": True, "should_fallback": True}
-        reset_ts = _reset_at_for_model(peek_cached_agy_usage(), model)
-        if reset_ts is not None and reset_ts > time.time():
-            verdict["error_context"] = {"reset_at": reset_ts}
-        return verdict
+        return _rate_limit(retryable=True)
     return None
 
 
@@ -2284,6 +2533,13 @@ class AgyACPClient(ACPClient):
         self._answering: list[_Turn] = []
         self._unoffered_models: set[str] = set()
         self._mcp_refused = False  # this agy could not take the tools over MCP: do not try again
+        self._fork_supported: bool | None = None
+
+    @contextlib.contextmanager
+    def _session(self, timeout_seconds: float, *, allow_file_requests: bool = False) -> Any:
+        with self._own_session("", timeout_seconds, None, park=math.isinf(timeout_seconds),
+                               allow_file_requests=allow_file_requests) as session:
+            yield session
 
     @property
     def _idle(self) -> _Continuation | None:
@@ -2387,28 +2643,35 @@ class AgyACPClient(ACPClient):
         update = params.get("update") if isinstance(params, dict) else None
         update = update if _PROMPTING.get() and isinstance(update, dict) else {}
         kind = str(update.get("sessionUpdate") or "").strip()
+        turn = _TURN.get()
         if kind == "usage_update":
-            turn, used = _TURN.get(), _token_count(update.get("used"))
-            if turn is not None and used:  # agy may open a turn with ``used: 0``
-                meta = update.get("_meta")
-                vendor = meta.get("antigravity") if isinstance(meta, dict) else None
-                usage = vendor.get("turnUsage") if isinstance(vendor, dict) else None
-                turn.usage_updates.append((used, usage if isinstance(usage, dict) else {}))
+            used = _token_count(update.get("used"))
+            if turn is not None:
+                size = _token_count(update.get("size"))
+                if size is not None and size >= 1024:
+                    record_model_context_size(turn.model or str(turn.boundary.get("model") or "").strip(), size)
+                if used:  # agy may open a turn with ``used: 0``
+                    meta = update.get("_meta")
+                    vendor = meta.get("antigravity") if isinstance(meta, dict) else None
+                    usage = vendor.get("turnUsage") if isinstance(vendor, dict) else None
+                    turn.usage_updates.append((used, usage if isinstance(usage, dict) else {}))
+        elif kind in ("agent_message_chunk", "agent_thought_chunk"):
+            message_id = update.get("messageId")
+            if turn is not None and isinstance(message_id, str) and message_id.strip():
+                turn.last_message_id = message_id.strip()
         elif kind == "tool_call" and not self._own_mcp_tool(update.get("name")):
             # The title is model-chosen text bound for a log line and the next prompt: plain chars only.
             name = str(update.get("title") or update.get("kind") or "unnamed")
             name = " ".join(re.sub(r"[^\w .:/-]", " ", name).split())[:80] or "unnamed"
             logger.warning("%s agy ran its native tool %r instead of a Hermes tool call; that costs an "
                            "extra model call.", self.label, name)
-            turn = _TURN.get()
             if turn is not None:
                 turn.native_tools.append(name)
-        turn = _TURN.get()
         if turn is not None and turn.tool_server is not None:
             if msg.get("method") == "session/request_permission":
                 self._answer_mcp_permission(turn.tool_server, msg, kwargs["process"])
                 return True
-            if kind == "agent_message_chunk" and turn.tool_server.called:
+            if kind in ("agent_message_chunk", "agent_thought_chunk") and turn.tool_server.called:
                 return True  # only the model's reaction to the queued notes, cut off a moment later
         return super()._handle_server_message(msg, **kwargs)
 
@@ -2718,6 +2981,18 @@ class AgyACPClient(ACPClient):
         args, _stripped = sanitize_acp_args(self._acp_args)
         return _short_hash([str(self._acp_command or ""), list(args), isolation_enabled()])
 
+    @staticmethod
+    def _parse_fork_points(raw: Any) -> tuple[tuple[int, str], ...]:
+        points: list[tuple[int, str]] = []
+        if not isinstance(raw, (list, tuple)):
+            return ()
+        for entry in raw:
+            if isinstance(entry, (list, tuple)) and len(entry) == 2:
+                count, message_id = entry
+                if isinstance(count, int) and not isinstance(count, bool) and count > 0 and isinstance(message_id, str) and message_id.strip():
+                    points.append((count, message_id.strip()))
+        return tuple(points[-_MAX_FORK_POINTS:])
+
     def _write_parked_record(self, channel: _Continuation) -> bool:
         if not channel.scope or not channel.session_id or not channel.digest:
             return False
@@ -2740,6 +3015,7 @@ class AgyACPClient(ACPClient):
             "thought_level": channel.thought_level,
             "interrupted": channel.interrupted,
             "mcp": channel.tool_server is not None,
+            "fork_points": [[c, mid] for c, mid in channel.fork_points],
             "app_data_dir": str(channel.app_data_dir) if channel.app_data_dir is not None else None,
         }
         path = _parked_record_path(channel.scope)
@@ -2885,6 +3161,7 @@ class AgyACPClient(ACPClient):
                 turn.adopt_miss = "its record is incomplete"
                 _discard_conversation(record_app_dir, session_id)
                 return None
+            fork_points = self._parse_fork_points(record.get("fork_points"))
             detached = _Continuation(
                 stack=contextlib.ExitStack(), session={}, request=None,
                 proc=None,  # type: ignore[arg-type]  # a digest claim only; loaded below on a match
@@ -2892,11 +3169,14 @@ class AgyACPClient(ACPClient):
                 call_ids=call_ids, message_hashes=message_hashes, context_hashes=context_hashes,
                 notice=str(record.get("notice") or ""), nonces=nonces, scope=scope,
                 thought_levels=thought_levels, thought_level=thought_level,
-                interrupted=record.get("interrupted") is True)
+                interrupted=record.get("interrupted") is True, fork_points=fork_points)
             tail, miss = self._continuation_tail(detached, full_messages, turn, kwargs)
             if tail is None:
                 turn.adopt_miss = f"it cannot continue: {miss}"
-                _discard_conversation(record_app_dir, session_id)
+                if detached.fork_points:
+                    turn.missed_adopted = (detached, mcp)
+                else:
+                    _discard_conversation(record_app_dir, session_id)
                 return None
             budget = _timeout_seconds(kwargs.get("timeout"))
             stack = contextlib.ExitStack()
@@ -2919,7 +3199,8 @@ class AgyACPClient(ACPClient):
                 session_id=session_id, app_data_dir=turn.managed_app_data_dir, count=count,
                 digest=digest, call_ids=call_ids, message_hashes=message_hashes,
                 context_hashes=context_hashes, notice=detached.notice, nonces=nonces, scope=scope,
-                thought_levels=thought_levels, thought_level=thought_level, tool_server=turn.tool_server)
+                thought_levels=thought_levels, thought_level=thought_level, tool_server=turn.tool_server,
+                agent_capabilities=dict(turn.agent_capabilities), fork_points=fork_points)
             turn.adopted = True
             if timing_enabled():
                 logger.info("%s timing adopt=%.3fs", self.label,
@@ -2987,13 +3268,27 @@ class AgyACPClient(ACPClient):
             stack, timeout_seconds, turn=turn,
             make_context=lambda remaining: self._own_session(session_id, remaining, turn.tool_server if turn else None))
 
+    def _enter_forked_session(self, stack: contextlib.ExitStack, timeout_seconds: float, *,
+                              source_session_id: str, fork_message_id: str = "", turn: _Turn | None = None,
+                              mcp: bool = False) -> tuple[dict[str, Any], Any]:
+        """``_enter_session`` via ACP ``session/fork`` from an existing session (optionally at *fork_message_id*)."""
+        if turn is not None and mcp:
+            turn.tool_server = stack.enter_context(ToolServer(turn.tool_schemas))
+        return self._enter_with_flag_retry(
+            stack, timeout_seconds, turn=turn,
+            make_context=lambda remaining: self._own_session(
+                "", remaining, turn.tool_server if turn else None,
+                fork_from=source_session_id, fork_message_id=fork_message_id))
+
     @contextlib.contextmanager
     def _own_session(self, session_id: str, timeout_seconds: float, tool_server: ToolServer | None = None,
-                     *, park: bool = True) -> Any:
+                     *, park: bool = True, fork_from: str = "", fork_message_id: str = "",
+                     allow_file_requests: bool = False) -> Any:
         """Start one ACP process and yield the base ``_session`` shape for what that one cannot do:
-        resume *session_id*, or start a session (no *session_id*) that takes Hermes' tools from
-        *tool_server*. The setup is bounded by *timeout_seconds*; with *park* the deadline then opens
-        up and the caller's per-round timer governs prompts, like a base session entered for parking."""
+        resume *session_id*, fork *fork_from*, or start a session that takes Hermes' tools from
+        *tool_server* / captures capabilities for multimodal prompts. The setup is bounded by
+        *timeout_seconds*; with *park* the deadline then opens up and the caller's per-round timer
+        governs prompts, like a base session entered for parking."""
         proc = self._spawn()
         inbox: queue.Queue[dict[str, Any]] = queue.Queue()
         stderr_tail: deque[str] = deque(maxlen=40)
@@ -3035,7 +3330,7 @@ class AgyACPClient(ACPClient):
                     continue
                 if self._handle_server_message(
                     msg, process=proc, cwd=self._acp_cwd, text_parts=text_parts,
-                    reasoning_parts=reasoning_parts, allow_file_requests=False,
+                    reasoning_parts=reasoning_parts, allow_file_requests=allow_file_requests,
                 ) or msg.get("id") != request_id:
                     continue
                 if "error" in msg:
@@ -3053,6 +3348,10 @@ class AgyACPClient(ACPClient):
             init = _request("initialize", _BASE_INITIALIZE_PARAMS) or {}
             capabilities = init.get("agentCapabilities") if isinstance(init, dict) else None
             capabilities = capabilities if isinstance(capabilities, dict) else {}
+            session_caps = capabilities.get("sessionCapabilities")
+            self._fork_supported = isinstance(session_caps, dict) and session_caps.get("fork") is not None
+            if (turn := _TURN.get()) is not None:
+                turn.agent_capabilities = dict(capabilities)
             params: dict[str, Any] = {"cwd": self._acp_cwd, "mcpServers": []}
             unavailable = ""
             if tool_server is not None:
@@ -3063,7 +3362,10 @@ class AgyACPClient(ACPClient):
                                   _meta={"antigravity": {"eagerMcpServers": ["hermes"]}})
                 else:
                     unavailable = "does not take MCP servers over HTTP"
-            if session_id:
+            if fork_from:
+                session = self._fork_session(
+                    _request, capabilities, params, fork_from=fork_from, fork_message_id=fork_message_id)
+            elif session_id:
                 session = self._resume_session(_request, capabilities, {"sessionId": session_id, **params})
             else:
                 session = _request("session/new", params) or {}
@@ -3080,6 +3382,25 @@ class AgyACPClient(ACPClient):
             yield session, _request
         finally:
             self._release_process(proc)
+
+    def _fork_session(self, request: Any, capabilities: dict[str, Any], params: dict[str, Any],
+                      *, fork_from: str, fork_message_id: str = "") -> dict[str, Any]:
+        """Fork *fork_from* via ACP ``session/fork`` (optionally at *fork_message_id* via JetBrains AIR meta)."""
+        session_caps = capabilities.get("sessionCapabilities")
+        if not isinstance(session_caps, dict) or session_caps.get("fork") is None:
+            raise RuntimeError(f"{self.label} does not advertise ACP session/fork.")
+        fork_params: dict[str, Any] = {"sessionId": fork_from, **params}
+        if fork_message_id:
+            meta = dict(fork_params.get("_meta")) if isinstance(fork_params.get("_meta"), dict) else {}
+            meta["jetbrains"] = {"air": {"fork": {"version": 1, "messageId": fork_message_id}}}
+            fork_params["_meta"] = meta
+        session = request("session/fork", fork_params) or {}
+        if not isinstance(session, dict):
+            raise RuntimeError(f"{self.label} did not return a valid session/fork response.")
+        new_sid = str(session.get("sessionId") or "").strip()
+        if not new_sid or new_sid == fork_from:
+            raise RuntimeError(f"{self.label} did not return a new sessionId for session/fork.")
+        return {**session, "sessionId": new_sid}
 
     def _resume_session(self, request: Any, capabilities: dict[str, Any], params: dict[str, Any]) -> dict[str, Any]:
         """Resume ``params["sessionId"]``: with ``session/resume`` when agy offers it, which skips the
@@ -3154,8 +3475,8 @@ class AgyACPClient(ACPClient):
         channel.message_hashes = tuple(detail.get("messages") or ())
         channel.context_hashes = dict(detail.get("context") or {})
         channel.interrupted = True
-        channel.notice = " ".join([_INTERRUPTED_NOTICE, *([_native_tools_notice(turn.native_tools)]
-                                                          if turn.native_tools else [])])
+        channel.notice = " ".join([_INTERRUPTED_NOTICE, *([_native_tools_notice(
+            turn.native_tools, mcp=turn.tool_server is not None)] if turn.native_tools else [])])
         if turn.nonce:
             channel.nonces = channel.nonces | {turn.nonce}
         # This round took the conversation's record when it began: one there now is a newer round's.
@@ -3235,6 +3556,156 @@ class AgyACPClient(ACPClient):
         if proc is not None:
             with contextlib.suppress(OSError, ValueError):
                 _send_cancel(proc, session_id)
+
+    def _fork_candidate_tail(
+        self, source: _Continuation, messages: list[dict[str, Any]], turn: _Turn,
+        kwargs: dict[str, Any], *, same_scope: bool, source_mcp: bool, want_mcp: bool,
+    ) -> tuple[list[dict[str, Any]], int, str, tuple[str, ...]] | None:
+        """Best matching fork point in *source* for *messages*, or ``None``."""
+        if (not reuse_enabled() or not source.session_id or not source.message_hashes
+                or not source.context_hashes or source_mcp != want_mcp):
+            return None
+        current_context = {
+            "cwd": self._hermes_cwd, "isolated": isolation_enabled(),
+            "model": str(kwargs.get("model") or ""), "effort": turn.effort or "",
+            "tools": kwargs.get("tools") or [], "tool_choice": kwargs.get("tool_choice"),
+        }
+        try:
+            for key, value in current_context.items():
+                if source.context_hashes.get(key) != _short_hash(value):
+                    return None
+        except (TypeError, ValueError, RecursionError, UnicodeError):
+            return None
+        candidates: list[tuple[int, str]] = []
+        if not same_scope and not source.call_ids and not source.interrupted and 0 < source.count < len(messages):
+            candidates.append((source.count, ""))
+        seen_counts = {count for count, _ in candidates}
+        for fp_count, fp_msg_id in source.fork_points:
+            if fp_msg_id and 0 < fp_count < len(messages) and fp_count not in seen_counts:
+                candidates.append((fp_count, fp_msg_id))
+                seen_counts.add(fp_count)
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        for fp_count, fp_msg_id in candidates:
+            if fp_count > len(source.message_hashes):
+                continue
+            tail = messages[fp_count:]
+            if not tail or any(str(message.get("role") or "") != "user" for message in tail):
+                continue
+            detail: dict[str, Any] = {}
+            digest = self._continuation_digest(
+                messages[:fp_count], scope=source.scope or turn.scope, model=kwargs.get("model"),
+                effort=turn.effort, tools=kwargs.get("tools"), tool_choice=kwargs.get("tool_choice"),
+                detail=detail)
+            msg_hashes = tuple(detail.get("messages") or ())
+            if digest and msg_hashes == source.message_hashes[:fp_count]:
+                return tail, fp_count, fp_msg_id, msg_hashes
+        return None
+
+    def _try_fork_parked(
+        self, turn: _Turn, full_messages: list[dict[str, Any]], kwargs: dict[str, Any],
+        *, same_scope_saved: _Continuation | None = None, same_scope_mcp: bool | None = None,
+    ) -> tuple[_Continuation, list[dict[str, Any]]] | None:
+        """Try to fork a live or on-disk parked session without modifying or deleting the source."""
+        if self._fork_supported is False:
+            return None
+        want_mcp = self._offers_mcp_tools(turn)
+        candidates: list[tuple[_Continuation, bool, bool]] = []
+        seen_sids: set[str] = set()
+        if same_scope_saved is not None and same_scope_saved.session_id:
+            source_mcp = same_scope_saved.tool_server is not None if same_scope_mcp is None else same_scope_mcp
+            candidates.append((same_scope_saved, True, source_mcp))
+            seen_sids.add(same_scope_saved.session_id)
+        with self._active_process_lock:
+            other_live = list(self._parked.values())
+        for channel in other_live:
+            if channel.session_id and channel.session_id not in seen_sids:
+                candidates.append((channel, False, channel.tool_server is not None))
+                seen_sids.add(channel.session_id)
+        try:
+            record_paths = sorted(_parked_records_dir().glob("*.json"))
+        except OSError:
+            record_paths = []
+        spawn_key = self._spawn_key()
+        now = time.time()
+        ttl = _record_ttl()
+        for path in record_paths:
+            record = _read_parked_record(path)
+            if not record or record.get("version") != _PARKED_RECORD_VERSION:
+                continue
+            if record.get("spawn_key") != spawn_key:
+                continue
+            sid = str(record.get("session_id") or "").strip()
+            if not sid or sid in seen_sids:
+                continue
+            try:
+                parked_at = float(record.get("parked_at") or 0)
+                count = int(record.get("count") or 0)
+                digest = bytes.fromhex(str(record.get("digest") or ""))
+                message_hashes = tuple(str(item) for item in record.get("message_hashes") or ())
+                context_hashes = {str(k): str(v) for k, v in (record.get("context_hashes") or {}).items()}
+                call_ids = tuple(str(item) for item in record.get("call_ids") or ())
+                nonces = frozenset(str(item) for item in record.get("nonces") or ())
+            except (AttributeError, TypeError, ValueError):
+                continue
+            if not digest or count <= 0 or len(message_hashes) != count or now - parked_at > ttl:
+                continue
+            detached = _Continuation(
+                stack=contextlib.ExitStack(), session={}, request=None,
+                proc=None,  # type: ignore[arg-type]
+                session_id=sid, app_data_dir=_record_app_dir(record), count=count, digest=digest,
+                call_ids=call_ids, message_hashes=message_hashes, context_hashes=context_hashes,
+                nonces=nonces, scope=str(record.get("scope") or ""),
+                interrupted=record.get("interrupted") is True,
+                fork_points=self._parse_fork_points(record.get("fork_points")))
+            candidates.append((detached, detached.scope == turn.scope, record.get("mcp") is True))
+            seen_sids.add(sid)
+
+        chosen: tuple[_Continuation, list[dict[str, Any]], int, str, tuple[str, ...], bool] | None = None
+        for source, same_scope, source_mcp in candidates:
+            match = self._fork_candidate_tail(
+                source, full_messages, turn, kwargs,
+                same_scope=same_scope, source_mcp=source_mcp, want_mcp=want_mcp)
+            if match is not None:
+                tail, fp_count, fp_msg_id, prefix_hashes = match
+                if chosen is None or fp_count > chosen[2]:
+                    chosen = (source, tail, fp_count, fp_msg_id, prefix_hashes, source_mcp)
+        if chosen is None:
+            return None
+        source, tail, fp_count, fp_msg_id, prefix_hashes, source_mcp = chosen
+        budget = _timeout_seconds(kwargs.get("timeout"))
+        stack = contextlib.ExitStack()
+        token = _TURN.set(turn)
+        try:
+            session, request = self._enter_forked_session(
+                stack, budget if budget is not None else 120.0,
+                source_session_id=source.session_id, fork_message_id=fp_msg_id,
+                turn=turn, mcp=source_mcp)
+        except Exception as exc:
+            logger.info("%s session/fork from %s failed (%s); falling back.", self.label, source.session_id, exc)
+            turn.tool_server = None
+            stack.close()
+            return None
+        finally:
+            _TURN.reset(token)
+        new_sid = str(session.get("sessionId") or "").strip()
+        detail: dict[str, Any] = {}
+        digest = self._continuation_digest(
+            full_messages[:fp_count], scope=turn.scope, model=kwargs.get("model"),
+            effort=turn.effort, tools=kwargs.get("tools"), tool_choice=kwargs.get("tool_choice"),
+            detail=detail, known_hashes=prefix_hashes)
+        channel = _Continuation(
+            stack=stack, session=session, request=request, proc=turn.proc,
+            session_id=new_sid, app_data_dir=turn.managed_app_data_dir, count=fp_count,
+            digest=digest, call_ids=(), message_hashes=tuple(detail.get("messages") or prefix_hashes),
+            context_hashes=dict(detail.get("context") or {}), nonces=source.nonces, scope=turn.scope,
+            tool_server=turn.tool_server, agent_capabilities=dict(turn.agent_capabilities), fork_points=())
+        turn.prefix_hashes = prefix_hashes
+        turn.prefix_count = fp_count
+        turn.tail_roles = tuple(str(message.get("role") or "") for message in tail)
+        turn.adopted = True
+        at_msg = f" (messageId {fp_msg_id})" if fp_msg_id else ""
+        logger.info("%s forked agy session %s at message %d%s.", self.label, source.session_id, fp_count, at_msg)
+        return channel, tail
 
     def _enter_session(
         self, stack: contextlib.ExitStack, timeout_seconds: float, *,
@@ -3351,6 +3822,8 @@ class AgyACPClient(ACPClient):
                     raise RuntimeError("Antigravity ACP continuation is unavailable.")
                 session, request = channel.session, channel.request
                 session_id = channel.session_id or str(session.get("sessionId") or "").strip()
+                if not turn.adopted:
+                    turn.agent_capabilities = dict(channel.agent_capabilities)
             else:
                 stack = contextlib.ExitStack()
                 try:
@@ -3369,7 +3842,8 @@ class AgyACPClient(ACPClient):
                         raise RuntimeError("Antigravity ACP process was not tracked.")
                     turn.channel = _Continuation(
                         stack, session, request, turn.proc, session_id=session_id,
-                        app_data_dir=turn.managed_app_data_dir, tool_server=turn.tool_server)
+                        app_data_dir=turn.managed_app_data_dir, tool_server=turn.tool_server,
+                        agent_capabilities=dict(turn.agent_capabilities))
                 else:
                     one_shot_stack = stack
 
@@ -3414,15 +3888,22 @@ class AgyACPClient(ACPClient):
                 # The level the final answer runs at: the session default unless set below. A split
                 # prompt's ACK parts drop to low and come back to exactly this level.
                 thought_level = str((level_option or {}).get("currentValue") or "")
-                if effort and effort in levels and effort != thought_level:
+                selected_level = _select_thought_level(effort, levels)
+                if selected_level and selected_level != thought_level:
+                    if selected_level != effort:
+                        logger.debug("%s does not offer thought_level %r; clamping to %r.",
+                                     self.label, effort, selected_level)
                     try:
                         request("session/set_config_option",
-                                {"sessionId": session_id, "configId": "thought_level", "value": effort})
-                        thought_level = effort
+                                {"sessionId": session_id, "configId": "thought_level", "value": selected_level})
+                        thought_level = selected_level
                     except (RuntimeError, TimeoutError, OSError) as exc:
-                        logger.warning("%s thought_level %r failed; using the session default: %s", self.label, effort, exc)
+                        logger.warning("%s thought_level %r failed; using the session default: %s", self.label, selected_level, exc)
                         turn.setup_ok = False
                         thought_level = ""  # the session's level is unknown: leave it alone
+                elif selected_level and selected_level != effort:
+                    logger.debug("%s does not offer thought_level %r; keeping %r.",
+                                 self.label, effort, selected_level)
                 # Neither case below is a setup failure: a model without that level runs at its own
                 # default in every fresh session too, so a parked session stays equivalent and may be
                 # reused. Only a failed RPC leaves the state unknown. (A session already at the
@@ -3432,7 +3913,7 @@ class AgyACPClient(ACPClient):
                     # expected for every effort Hermes sends, so not worth a warning.
                     logger.debug("%s model %r has a fixed reasoning budget; ignoring effort %r.",
                                  self.label, chosen or model, effort)
-                elif effort and effort not in levels:
+                elif effort and selected_level is None:
                     logger.warning("%s does not offer thought_level %r; using the session default.", self.label, effort)
                 # Pin the session mode to "default" (ask-before-edits), fail-closed: the mode is the
                 # only mechanical brake on agy's native tools — in "accept-edits" they edit without
@@ -3495,6 +3976,10 @@ class AgyACPClient(ACPClient):
                 header += "\n\n" + _HERMES_FORMAT_OVERRIDE
                 if turn.tool_server is not None:
                     header = _with_tool_guidance(header, turn.tools, rule=_MCP_TOOLS_RULE)
+                    if aliases := turn.tool_server.aliases():
+                        header += "\n\nShortened MCP tool names: " + "; ".join(
+                            f"{TOOL_PREFIX}{wire} = {orig}" for wire, orig in aliases.items()
+                        )
                 else:
                     header = _with_tool_guidance(header, turn.tools, turn.nonce)
                 prompt_text = header + separator + transcript
@@ -3575,7 +4060,20 @@ class AgyACPClient(ACPClient):
             text_parts: list[str] = live_text if live_text is not None else []
             reasoning_parts: list[str] = live_reasoning if live_reasoning is not None else []
             prompt_started = time.perf_counter()
+            prompt_caps = (turn.agent_capabilities.get("promptCapabilities") or {}) if isinstance(turn.agent_capabilities, dict) else {}
             prompt_blocks: list[dict[str, Any]] = [{"type": "text", "text": final}, *turn.images]
+            if turn.audio:
+                if prompt_caps.get("audio"):
+                    prompt_blocks.extend(turn.audio)
+                else:
+                    logger.warning("%s does not advertise promptCapabilities.audio; skipping %d audio attachment(s).",
+                                   self.label, len(turn.audio))
+            if turn.resources:
+                if prompt_caps.get("embeddedContext") or prompt_caps.get("audio"):
+                    prompt_blocks.extend(turn.resources)
+                else:
+                    logger.warning("%s does not advertise multimodal resource support; skipping %d document attachment(s).",
+                                   self.label, len(turn.resources))
             turn.usage_updates.clear()
             self._begin_answer(turn)
             if turn.tool_server is not None:
@@ -3693,6 +4191,7 @@ class AgyACPClient(ACPClient):
         # Only this scope's parked session is consulted. A scopeless request (titles, summaries)
         # runs one-shot and never closes or evicts another conversation's parked session.
         saved = self._take_parked(turn.scope)
+        missed_saved: _Continuation | None = None
         wire_source = full_messages
         tail: list[dict[str, Any]] | None = None
         miss_logged = False
@@ -3702,14 +4201,35 @@ class AgyACPClient(ACPClient):
                 logger.info("%s reuse miss (%s); sending the full transcript (%d messages) to a fresh session.",
                             self.label, miss, len(full_messages))
                 miss_logged = True
-                self._close_channel(saved)
+                missed_saved = saved
                 saved = None
-        if saved is None and turn.scope and reuse_enabled():
-            # No live session in this client: another one, or this one before an idle expiry, may have
-            # left one on disk for this conversation. Any failure inside is a miss.
-            adopted = self._adopt_parked(turn, full_messages, kwargs)
-            if adopted is not None:
-                saved, tail = adopted
+        try:
+            if saved is None and turn.scope and reuse_enabled():
+                if missed_saved is None:
+                    # No live session in this client: another one, or this one before an idle expiry, may have
+                    # left one on disk for this conversation. Any failure inside is a miss.
+                    adopted = self._adopt_parked(turn, full_messages, kwargs)
+                    if adopted is not None:
+                        saved, tail = adopted
+                if saved is None and len(full_messages) >= 2:
+                    if missed_saved is not None:
+                        fork_source: _Continuation | None = missed_saved
+                        fork_mcp: bool | None = missed_saved.tool_server is not None
+                    elif turn.missed_adopted is not None:
+                        fork_source, fork_mcp = turn.missed_adopted
+                    else:
+                        fork_source, fork_mcp = None, None
+                    forked = self._try_fork_parked(
+                        turn, full_messages, kwargs, same_scope_saved=fork_source, same_scope_mcp=fork_mcp)
+                    if forked is not None:
+                        saved, tail = forked
+        finally:
+            if missed_saved is not None:
+                self._close_channel(missed_saved)
+            if turn.missed_adopted is not None:
+                missed_detached, _ = turn.missed_adopted
+                turn.missed_adopted = None
+                _discard_conversation(missed_detached.app_data_dir, missed_detached.session_id)
         if saved is not None and tail is not None:
             with self._active_process_lock:
                 stopped = turn.stopped or self._cancelled
@@ -3718,6 +4238,8 @@ class AgyACPClient(ACPClient):
                     turn.proc = saved.proc
                     turn.managed_app_data_dir = saved.app_data_dir
                     turn.tool_server = saved.tool_server
+                    if not turn.adopted:
+                        turn.agent_capabilities = dict(saved.agent_capabilities)
             if stopped:
                 self._close_channel(saved)
                 raise RuntimeError("Antigravity ACP request was cancelled.")
@@ -3731,9 +4253,14 @@ class AgyACPClient(ACPClient):
                         f"no parked session for this conversation; {others} other conversation(s) parked")
                 logger.info("%s reuse miss (%s); sending the full transcript (%d messages) "
                             "to a fresh session.", self.label, miss, len(full_messages))
-        if wire_source is full_messages and turn.source_messages is not None:
-            # A fresh session holds none of the model's earlier calls: name each result's arguments.
-            wire_source = _project_tool_results(turn.source_messages, with_arguments=True)
+        if turn.source_messages is not None and (wire_source is full_messages or turn.tool_server is not None):
+            # A fresh session holds none of the model's earlier calls, and MCP tool-result rounds
+            # benefit from naming each result's arguments as well.
+            projected_with_args = _project_tool_results(turn.source_messages, with_arguments=True)
+            if wire_source is full_messages:
+                wire_source = projected_with_args
+            elif len(projected_with_args) >= len(wire_source):
+                wire_source = projected_with_args[len(projected_with_args) - len(wire_source):]
         raw_timeout = kwargs.get("timeout")
         timeout_budget = _timeout_seconds(raw_timeout)
         extract_started = time.monotonic()
@@ -3741,7 +4268,7 @@ class AgyACPClient(ACPClient):
                         if timeout_budget is not None else _IMAGE_TURN_TIMEOUT_CAP_SECONDS)
         image_deadline = extract_started + max(image_budget, 0.1)
         try:
-            wire_messages, turn.images = _extract_images(
+            wire_messages, turn.images, turn.audio, turn.resources = _extract_media(
                 wire_source, deadline=image_deadline, cancel_check=lambda: self._turn_stopped(turn),
             )
         except BaseException:
@@ -3886,6 +4413,8 @@ class AgyACPClient(ACPClient):
                                          f"None of it ran{' this round' if old_nonce else ''}. Continue the same Hermes "
                                          f"request. {_discard_guard(rejections)}")
                     turn.images = []
+                    turn.audio = []
+                    turn.resources = []
                     turn.dropped_pending = False
                     turn.stripped_envelope = False
                     turn.envelope_cut = False
@@ -3945,10 +4474,13 @@ class AgyACPClient(ACPClient):
                     channel.call_ids = tuple(ids) if can_park_tools else ()
                     channel.message_hashes = tuple(detail.get("messages") or ())
                     channel.context_hashes = dict(detail.get("context") or {})
+                    if can_park_final and turn.last_message_id:
+                        kept = tuple((c, mid) for c, mid in channel.fork_points if c != len(expected))
+                        channel.fork_points = (*kept, (len(expected), turn.last_message_id))[-_MAX_FORK_POINTS:]
                     notices = [f"[agy-cli: parts of your previous reply did not run: {discarded}. "
                                f"{_discard_guard(rejections)}]"] if discarded else []
                     if turn.native_tools:
-                        notices.append(_native_tools_notice(turn.native_tools))
+                        notices.append(_native_tools_notice(turn.native_tools, mcp=turn.tool_server is not None))
                     channel.notice = " ".join(notices)
                     if turn.nonce:
                         channel.nonces = channel.nonces | {turn.nonce}

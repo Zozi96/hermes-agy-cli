@@ -37,9 +37,10 @@ import sys
 import time
 import urllib.request
 
+_raw_levels = os.environ.get("FAKE_AGY_THOUGHT_LEVELS", "low,medium,high,xhigh")
 state = {"model": "gemini-4-neon", "thought_level": "high", "prompts": 0,
          "mode": os.environ.get("FAKE_AGY_MODE", "default"),
-         "levels": ["low", "medium", "high", "xhigh"], "failed_thought_level": 0}
+         "levels": [v.strip() for v in _raw_levels.split(",") if v.strip()], "failed_thought_level": 0}
 
 
 def send(message):
@@ -48,16 +49,20 @@ def send(message):
 
 
 def update(kind, text):
+    body = {"sessionUpdate": kind, "content": {"type": "text", "text": text}}
+    if os.environ.get("FAKE_AGY_FORK") == "1" and kind == "agent_message_chunk":
+        body["messageId"] = f"msg_{state['prompts']}"
     send({"jsonrpc": "2.0", "method": "session/update",
-          "params": {"sessionId": "s1", "update": {"sessionUpdate": kind,
-                                                   "content": {"type": "text", "text": text}}}})
+          "params": {"sessionId": state.get("session_id", "s1"), "update": body}})
 
 
 def usage_update(used, turn_usage=None):
-    body = {"sessionUpdate": "usage_update", "used": used, "size": 1048576}
+    size = int(os.environ.get("FAKE_AGY_USAGE_SIZE") or 1048576)
+    body = {"sessionUpdate": "usage_update", "used": used, "size": size}
     if turn_usage is not None:
         body["_meta"] = {"antigravity": {"turnUsage": turn_usage}}
-    send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "s1", "update": body}})
+    send({"jsonrpc": "2.0", "method": "session/update",
+          "params": {"sessionId": state.get("session_id", "s1"), "update": body}})
 
 
 def _store_path():
@@ -150,7 +155,9 @@ def mcp_connect(params):
         mcp_post("initialize", {"protocolVersion": "2025-06-18"})
         mcp_post("notifications/initialized", notification=True)
         mcp["tools"] = [tool["name"] for tool in mcp_post("tools/list")["tools"]]
-        mcp_log({"tools": mcp["tools"], "eager": params["_meta"]["antigravity"]["eagerMcpServers"]})
+        force_eager = (servers[0].get("_meta") or {}).get("antigravity", {}).get("forceAllToolsEager")
+        mcp_log({"tools": mcp["tools"], "eager": params["_meta"]["antigravity"]["eagerMcpServers"],
+                 "force_eager": force_eager})
 
 
 def mcp_log(entry):
@@ -236,8 +243,12 @@ for line in sys.stdin:
         capabilities = {"loadSession": True}
         if os.environ.get("FAKE_AGY_NO_RESUME") != "1":
             capabilities["sessionCapabilities"] = {"resume": {}}
+        if os.environ.get("FAKE_AGY_FORK") == "1":
+            capabilities.setdefault("sessionCapabilities", {})["fork"] = {}
         if os.environ.get("FAKE_AGY_NO_MCP") != "1":
             capabilities["mcpCapabilities"] = {"http": True}
+        if os.environ.get("FAKE_AGY_AUDIO") == "1":
+            capabilities["promptCapabilities"] = {"audio": True, "embeddedContext": True}
         send({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1, "agentCapabilities": capabilities}})
     elif method == "session/new":
         fail_flag = os.environ.get("FAKE_AGY_FAIL_ON_FLAG", "").strip()
@@ -251,6 +262,27 @@ for line in sys.stdin:
         _store_put(sid, {"prompts": 0})
         mcp_connect(params)
         send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": sid, "configOptions": options()}})
+    elif method == "session/fork":
+        src = str(params.get("sessionId") or "")
+        store = _store_load()
+        known = src in store if _store_path() else src == state.get("session_id", "s1")
+        if os.environ.get("FAKE_AGY_FORK_FAIL") == "1" or not known:
+            send({"jsonrpc": "2.0", "id": mid,
+                  "error": {"code": -32602, "message": f"Cannot fork session: {src}"}})
+            continue
+        fork_log = os.environ.get("FAKE_AGY_FORK_LOG", "").strip()
+        if fork_log:
+            with open(fork_log, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps({
+                    "fork_from": src,
+                    "fork_meta": ((params.get("_meta") or {}).get("jetbrains") or {}).get("air", {}).get("fork"),
+                    "mcp": bool(params.get("mcpServers")),
+                }) + "\n")
+        new_sid = f"{src}_fork_{len(store) + 1}"
+        state["session_id"] = new_sid
+        _store_put(new_sid, {"prompts": int((store.get(src) or {}).get("prompts") or 0), "forked_from": src})
+        mcp_connect(params)
+        send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": new_sid, "configOptions": options()}})
     elif method == "session/resume" and os.environ.get("FAKE_AGY_NO_RESUME"):
         error(mid, "Failed to read session; retry, or load it with session/load")
     elif method in ("session/load", "session/resume"):
@@ -308,6 +340,12 @@ for line in sys.stdin:
         text = prompt_items[0]["text"] if prompt_items else ""
         images = [{"mimeType": item.get("mimeType"), "bytes": len(item.get("data") or "")}
                   for item in prompt_items[1:] if isinstance(item, dict) and item.get("type") == "image"]
+        audio = [{"mimeType": item.get("mimeType"), "bytes": len(item.get("data") or "")}
+                 for item in prompt_items[1:] if isinstance(item, dict) and item.get("type") == "audio"]
+        resources = [{"uri": (item.get("resource") or {}).get("uri"),
+                      "mimeType": (item.get("resource") or {}).get("mimeType"),
+                      "bytes": len((item.get("resource") or {}).get("blob") or "")}
+                     for item in prompt_items[1:] if isinstance(item, dict) and item.get("type") == "resource"]
         if os.environ.get("FAKE_AGY_HANG") == "1" or "HANG_ROUND" in text:
             time.sleep(600)
         cap = int(os.environ.get("FAKE_AGY_MAX_BYTES") or 0)
@@ -322,7 +360,7 @@ for line in sys.stdin:
             previous_nonce, current_nonce = current_nonce, nonce_match.group(1)
         seen = dict(state, leaked_secret=bool(os.environ.get("OPENAI_API_KEY")),
                     auto_update_off=os.environ.get("AGY_CLI_DISABLE_AUTO_UPDATE") == "true",
-                    argv=sys.argv[1:], cwd=os.getcwd(), images=images,
+                    argv=sys.argv[1:], cwd=os.getcwd(), images=images, audio=audio, resources=resources,
                     session_id=params.get("sessionId", ""))
         reply = f"STATE {json.dumps(seen)}"
         ack = re.search(r"Reply only: (ACK (\d+))\]", text)
@@ -488,16 +526,26 @@ for line in sys.stdin:
             continue
         if "MCP_CALLS" in text and mcp:
             update("agent_message_chunk", "Looking. ")
+            if "MCP_NATIVE_TOOL" in text:
+                native = {"sessionUpdate": "tool_call", "toolCallId": "mcp_native_1", "title": "manage_task",
+                          "kind": "other", "status": "completed"}
+                send({"jsonrpc": "2.0", "method": "session/update",
+                      "params": {"sessionId": state.get("session_id", "s1"), "update": native}})
             if "MCP_TEXT_CALL" in text:
                 update("agent_message_chunk", xml_call(tool_call("skills_list", {"from": "text"}, "text_1")))
+            delay = float(os.environ.get("FAKE_AGY_MCP_DELAY") or 0)
             for number, name in enumerate(mcp["tools"][:2], 1):
-                send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "s1", "update": {
-                    "sessionUpdate": "tool_call", "toolCallId": f"c{number}", "name": f"mcp_hermes_{name}",
-                    "title": f"Run mcp_hermes_{name}"}}})
+                send({"jsonrpc": "2.0", "method": "session/update",
+                      "params": {"sessionId": state.get("session_id", "s1"), "update": {
+                          "sessionUpdate": "tool_call", "toolCallId": f"c{number}", "name": f"mcp_hermes_{name}",
+                          "title": f"Run mcp_hermes_{name}"}}})
                 if ask_permission(f"mcp_hermes_{name}", 910 + number):
+                    if number == 2 and delay > 0:
+                        time.sleep(delay)
                     answer = mcp_post("tools/call", {"name": name, "arguments": {"n": number}})
                     mcp_log({"call": name, "isError": answer["isError"], "text": answer["content"][0]["text"]})
                 time.sleep(0.02)
+            update("agent_thought_chunk", "reacting in thought")
             update("agent_message_chunk", "The tools said queued. ")
             for waiting in sys.stdin:
                 if json.loads(waiting).get("method") == "session/cancel":
@@ -626,6 +674,8 @@ for line in sys.stdin:
                 reply = json.dumps(call)
             else:
                 reply = xml_call(call)
+        if os.environ.get("FAKE_AGY_USAGE_SIZE"):
+            usage_update(100)
         update("agent_message_chunk", reply)
         result(mid)
     elif mid is not None:
