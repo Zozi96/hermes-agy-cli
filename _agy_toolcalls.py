@@ -402,6 +402,7 @@ def _bounded_broken_xml_end(text: str, start_from: int) -> int:
 
 
 _JSON_ESCAPABLE = frozenset('"\\/bfnrtu')
+_RAW_BREAKS = {"\n": "\\n", "\r": "\\r", "\t": "\\t"}
 _HEX4 = re.compile(r"[0-9A-Fa-f]{4}")
 
 
@@ -420,18 +421,22 @@ def _repaired_json_text(text: str) -> str | None:
 
 
 def _raw_decode_lenient_escapes(decoder: json.JSONDecoder, text: str, start: int, end: int) -> tuple[Any, int] | None:
-    """Decode text[start:end] after doubling backslashes JSON does not allow (``\\$``, ``\\'``, ``\\s``).
+    """Decode text[start:end] after doubling backslashes JSON does not allow (``\\$``, ``\\'``, ``\\s``)
+    and escaping line breaks and tabs left as they are inside a string.
 
-    Models write shell and regex escapes into tool-call JSON strings verbatim. Doubling the
-    backslash keeps the exact text the model meant to run. ``\\u`` counts as an escape only when
+    Models write shell and regex escapes, and whole scripts, into tool-call JSON strings verbatim.
+    The repair keeps the exact text the model meant to run. ``\\u`` counts as an escape only when
     four hex digits follow, so a raw Windows path (``C:\\users``) is repaired while ``\\u0041``
-    still decodes to ``A``. Returns (object, end offset in *text*) or None when nothing needed
-    repair or the block is still not JSON.
+    still decodes to ``A``. A call with raw line breaks must end at the first closing tag after them:
+    past it, or without one, a lost quote would make later text part of the call.
+    Returns (object, end offset in *text*) or None when nothing needed repair or the block is still
+    not JSON.
     """
     out: list[str] = []
     inserts: list[int] = []  # positions in the repaired text where a backslash was added
     length = 0
     in_string = False
+    close_at = text.find(_XML_CLOSE, start, end)  # the first one behind the current string's start
     i = start
     while i < end:
         ch = text[i]
@@ -449,8 +454,19 @@ def _raw_decode_lenient_escapes(decoder: json.JSONDecoder, text: str, start: int
             length += 2
             i += 1
             continue
+        if in_string and ch in _RAW_BREAKS:
+            if close_at < i:
+                break
+            end = close_at
+            inserts.append(length)
+            out.append(_RAW_BREAKS[ch])
+            length += 2
+            i += 1
+            continue
         if ch == '"':
             in_string = not in_string
+            if in_string and 0 <= close_at < i:
+                close_at = text.find(_XML_CLOSE, i, end)
         out.append(ch)
         length += 1
         i += 1
@@ -460,16 +476,16 @@ def _raw_decode_lenient_escapes(decoder: json.JSONDecoder, text: str, start: int
         obj, repaired_end = decoder.raw_decode("".join(out), 0)
     except (ValueError, RecursionError):
         return None
-    # Each repaired escape added one character; map the decoded end back onto *text*.
+    # Each repair added one character; map the decoded end back onto *text*.
     return obj, start + repaired_end - sum(1 for index in inserts if index < repaired_end)
 
 
 _CLOSING_TAG = r"</[A-Za-z_][\w:.-]{0,40}>"
-# What may stand where ``</tool_call>`` belongs once the call's JSON is complete: a stray brace or two,
-# then another format's closing tag (Claude ends blocks with its own ``</invoke>``), the next call or
-# the end of the reply. The nonce still decides whether the call runs.
+# What may stand where ``</tool_call>`` belongs once the call's JSON is complete: a stray bracket or
+# two, then a closing tag, its own or another format's (Claude ends blocks with its own ``</invoke>``),
+# the next call or the end of the reply. The nonce still decides whether the call runs.
 _WRONG_CLOSE = re.compile(
-    r"[\s}\]]{0,64}(?:" + _CLOSING_TAG + r"(?:\s{0,16}" + _CLOSING_TAG + r"){0,4}|(?=" + _XML_OPEN + r")|\Z)")
+    r"[\s}\]>]{0,64}(?:" + _CLOSING_TAG + r"(?:\s{0,16}" + _CLOSING_TAG + r"){0,4}|(?=" + _XML_OPEN + r")|\Z)")
 
 
 def _malformed_shape(block: str, error: str) -> str:

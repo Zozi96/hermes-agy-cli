@@ -540,6 +540,9 @@ class PureHelpers(unittest.TestCase):
             r"bad \uZZZZ": r"bad \uZZZZ",
             r"echo \$A A": r"echo \$A \u0041",
             r"tail \u00": r"tail \u00",
+            # Real Gemini reply: an inline script with its line breaks left as they are.
+            'python3 -c "\n\timport re\r\n"': 'python3 -c \\"\n\timport re\r\n\\"',
+            "echo \\$A\necho b": "echo \\$A\necho b",
         }
         for expected, wire_value in cases.items():
             with self.subTest(expected=expected):
@@ -550,8 +553,21 @@ class PureHelpers(unittest.TestCase):
                 self.assertEqual([c.id for c in calls], ["c1", "c2", "c1"])
                 self.assertEqual(json.loads(calls[1].function.arguments)["command"], expected)
 
-        # Still malformed: broken structure is not guessed at.
-        for broken in (r'"x\"', '"unterminated'):
+        for tail in ('}}}\nThe end is "}}}', '\necho b}}}</invoke>\nthen "}}}'):
+            with self.subTest(tail=tail):
+                calls, _, malformed, _ = m._extract_and_clean_tool_calls(
+                    open_tag + '{"id": "c2", "type": "function", "function": {"name": "terminal", "arguments": {"command": "echo a' + tail)
+                self.assertEqual((malformed, calls), (1, []))
+
+        # Text after the call is not part of it, whatever quotes, tags and line breaks it has.
+        wire = (open_tag + r'{"id": "c1", "type": "function", "function": {"name": "terminal", '
+                r'"arguments": {"command": "echo \$A"}}}' + close_tag + '\nA 5" pipe' + close_tag + '.\nBye.')
+        calls, cleaned, malformed, _ = m._extract_and_clean_tool_calls(wire)
+        self.assertEqual((malformed, [c.id for c in calls], cleaned), (0, ["c1"], f'A 5" pipe{close_tag}.\nBye.'))
+
+        # Still malformed: broken structure is not guessed at. A string with raw line breaks that runs
+        # past the call's closing tag, or has none, lost its quote: later text is no part of the command.
+        for broken in (r'"x\"', '"unterminated', '"echo a}}}' + close_tag + '\nSo "', '"echo a\nb}}}' + close_tag + ' so "'):
             with self.subTest(broken=broken):
                 bad = (open_tag + '{"id": "c2", "type": "function", "function": {"name": "terminal", '
                        '"arguments": {"command": ' + broken + '}}}' + close_tag)
@@ -572,7 +588,10 @@ class PureHelpers(unittest.TestCase):
                 ("nested closers", open_tag + body("c1") + "</invoke>\n</function_calls>", ["c1"], ""),
                 ("no closer, next call", open_tag + body("c1") + "\n" + good, ["c1", "c2"], ""),
                 ("no closer, end of reply", "Hi.\n" + open_tag + body("c1") + "\n", ["c1"], "Hi."),
-                ("extra brace", open_tag + body("c1") + "}" + close_tag + "\nBye.", ["c1"], "Bye.")):
+                ("extra brace", open_tag + body("c1") + "}" + close_tag + "\nBye.", ["c1"], "Bye."),
+                # Real Gemini reply: four calls in one session ended like this.
+                ("extra bracket", open_tag + body("c1") + ">" + close_tag + "\n" + good, ["c1", "c2"], ""),
+                ("extra bracket and brace", open_tag + body("c1") + "}\n>\n" + close_tag + "\nBye.", ["c1"], "Bye.")):
             with self.subTest(name=name):
                 shapes = []
                 calls, cleaned, malformed, stripped = m._extract_and_clean_tool_calls(wire, shapes)
@@ -584,6 +603,7 @@ class PureHelpers(unittest.TestCase):
         for name, wire, expected in (
                 ("one brace short", open_tag + body("c1")[:-1] + close_tag, "JSON error"),
                 ("prose", open_tag + body("c1") + " and then secret-word", "no closing tag after the JSON"),
+                ("quoted prose", open_tag + body("c1") + "\n> secret-word", "no closing tag after the JSON"),
                 ("no function", open_tag + '{"id": "secret-word"}' + close_tag, "not a function call object")):
             with self.subTest(name=name):
                 shapes = []
@@ -608,6 +628,10 @@ class PureHelpers(unittest.TestCase):
         second = '{"id":"b2","type":"function","function":{"name":"terminal","arguments":"{}"}}'
         calls, _, malformed, _ = m._extract_and_clean_tool_calls(bare + "\n" + second)
         self.assertEqual((malformed, [c.id for c in calls]), (0, ["b1", "b2"]))
+        # A bare call has no closing tag, so a raw line break in it is not repaired.
+        calls, _, malformed, _ = m._extract_and_clean_tool_calls(
+            r'{"id":"b3","type":"function","function":{"name":"terminal","arguments":"{\"command\":\"echo a' + '\nprose ' + r'\"}"}}')
+        self.assertEqual((malformed, calls), (1, []))
         # Valid escapes are never touched, and valid JSON needs no repair.
         self.assertIsNone(m._repaired_json_text(r'{"a":"\u0041\n"}'))
         self.assertEqual(json.loads(m._repaired_json_text(r'{"a":"\u0041 \d C:\users"}')), {"a": r"A \d C:\users"})
