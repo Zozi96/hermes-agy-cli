@@ -15,11 +15,15 @@ import json
 import os
 import re
 import shlex
+import shutil
+import socket
 import sys
 import tempfile
 import threading
 import time
 import unittest
+import urllib.error
+import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -56,6 +60,20 @@ except ImportError as exc:  # pragma: no cover - environment guard
     raise unittest.SkipTest(f"Hermes source not importable ({exc}); set HERMES_AGENT_SRC") from exc
 
 
+def setUpModule():
+    """Keep the suite off the developer's own setup: no ``HERMES_AGY_*`` settings from the shell, and
+    parked records go to a temp cache root instead of the real ``~/.hermes/cache``."""
+    clean = {key: value for key, value in os.environ.items() if not key.startswith("HERMES_AGY_")}
+    unittest.enterModuleContext(mock.patch.dict(os.environ, clean, clear=True))
+    root = unittest.enterModuleContext(tempfile.TemporaryDirectory(ignore_cleanup_errors=True))
+    unittest.enterModuleContext(mock.patch.object(m, "_hermes_cache_root", lambda: Path(root) / "agy-cli"))
+    unittest.enterModuleContext(mock.patch.object(m, "_startup_lock_path", lambda: Path(root) / "startup.lock"))
+
+
+def _mcp():
+    return sys.modules[m.__name__.replace("agy_acp_client", "_agy_mcp")]
+
+
 def _alive(pid: int) -> bool:
     if os.name == "nt":
         import ctypes
@@ -75,12 +93,6 @@ def _alive(pid: int) -> bool:
         return "\nState:\tZ" not in Path(f"/proc/{pid}/status").read_text()
     except OSError:
         return True
-
-
-def _fake_ack_inputs(acks: int) -> int:
-    """Uncached ``inputTokens`` the fake reports over its first *acks* prompts of a session:
-    prompt t carries 100 * t tokens, of which 40 (t = 1) or 100 * (t - 1) are cached."""
-    return sum(100 * t - (40 if t == 1 else 100 * (t - 1)) for t in range(1, acks + 1))
 
 
 def _wait_dead(pid: int, seconds: float = 10.0) -> bool:
@@ -395,20 +407,21 @@ class PureHelpers(unittest.TestCase):
         self.assertEqual(m._merge_part_usage([None, "bad"]), {})
         self.assertEqual(m._merge_part_usage([{"inputTokens": True, "outputTokens": float("inf")}]), {})
 
-    def test_merge_part_usage_can_sum_the_ack_parts_input_tokens(self):
-        parts = [
-            {"inputTokens": 100, "outputTokens": 7, "cachedReadTokens": 0, "thoughtTokens": 3},
-            {"inputTokens": 210, "outputTokens": 9, "cachedReadTokens": 100, "thoughtTokens": 4},
-            {"inputTokens": 320, "outputTokens": 15, "cachedReadTokens": 210, "thoughtTokens": 5},
-        ]
-        merged = m._merge_part_usage(parts, sum_input=True)
-        self.assertEqual(merged, {
-            "inputTokens": 630, "cachedReadTokens": 210,  # uncached summed, cached from the last part
-            "outputTokens": 31, "thoughtTokens": 12, "totalTokens": 871,  # (630 + 210) prompt + 31 output
-        })
-        # A part without inputTokens adds nothing; the default stays last-part-only.
-        self.assertEqual(m._merge_part_usage([parts[0], None, {"cachedReadTokens": 50}], sum_input=True)["inputTokens"], 100)
-        self.assertEqual(m._merge_part_usage(parts)["inputTokens"], 320)
+    def test_context_usage_counts_only_the_last_model_call_of_a_prompt(self):
+        # Two model calls in one prompt, as agy 1.6.1 reported them (its own tool ran in between).
+        first = {"inputTokens": 3166, "outputTokens": 129, "cachedReadTokens": 0, "thoughtTokens": 63, "totalTokens": 3295}
+        both = {"inputTokens": 5576, "outputTokens": 142, "cachedReadTokens": 956, "cachedWriteTokens": 0,
+                "thoughtTokens": 74, "totalTokens": 6674}
+        usage = m._context_usage(both, [(3295, first), (3379, both)])
+        self.assertEqual(usage, {"inputTokens": 2410, "cachedReadTokens": 956, "cachedWriteTokens": 0,
+                                 "outputTokens": 142, "thoughtTokens": 74, "totalTokens": 3366 + 142})
+        # One model call, or no update at all: agy's own numbers already are the context.
+        self.assertEqual(m._context_usage(first, [(3295, first)]), first)
+        self.assertEqual(m._context_usage(both, []), both)
+        self.assertIsNone(m._context_usage(None, [(5, {})]))
+        # No turnUsage: the prompt is what `used` leaves after the output, and cached never exceeds it.
+        bare = m._context_usage({"inputTokens": 900, "cachedReadTokens": 5000, "outputTokens": 100}, [(3000, {})])
+        self.assertEqual((bare["inputTokens"], bare["cachedReadTokens"], bare["totalTokens"]), (0, 2900, 3000))
 
     def test_max_prompt_bytes_default_and_env_override(self):
         with mock.patch.dict(os.environ, {"HERMES_AGY_ACP_MAX_PROMPT_BYTES": ""}):
@@ -451,6 +464,43 @@ class PureHelpers(unittest.TestCase):
                        '"arguments": {"command": ' + broken + '}}}' + close_tag)
                 calls, _, malformed, _ = m._extract_and_clean_tool_calls(good + bad)
                 self.assertEqual((malformed, [c.id for c in calls]), (1, ["c1"]))
+
+    def test_a_complete_call_survives_a_wrong_or_missing_closing_tag(self):
+        open_tag, close_tag = "<" + "tool_call>", "</" + "tool_call>"
+
+        def body(call_id):
+            return json.dumps({"id": call_id, "type": "function",
+                               "function": {"name": "terminal", "arguments": {"command": "echo </invoke>"}}})
+
+        good = open_tag + body("c2") + close_tag
+        for name, wire, ids, text in (
+                # Real Claude reply: the block ends with its own format's tag, then the next call.
+                ("invoke", open_tag + body("c1") + "</invoke>\n" + good, ["c1", "c2"], ""),
+                ("nested closers", open_tag + body("c1") + "</invoke>\n</function_calls>", ["c1"], ""),
+                ("no closer, next call", open_tag + body("c1") + "\n" + good, ["c1", "c2"], ""),
+                ("no closer, end of reply", "Hi.\n" + open_tag + body("c1") + "\n", ["c1"], "Hi."),
+                ("extra brace", open_tag + body("c1") + "}" + close_tag + "\nBye.", ["c1"], "Bye.")):
+            with self.subTest(name=name):
+                shapes = []
+                calls, cleaned, malformed, stripped = m._extract_and_clean_tool_calls(wire, shapes)
+                self.assertEqual(([c.id for c in calls], cleaned, malformed, stripped, shapes), (ids, text, 0, False, []))
+                self.assertEqual(json.loads(calls[0].function.arguments), {"command": "echo </invoke>"})
+
+        # Incomplete JSON, or prose where the closing tag belongs, is not guessed at. The log line says
+        # how the block broke and shows none of its contents.
+        for name, wire, expected in (
+                ("one brace short", open_tag + body("c1")[:-1] + close_tag, "JSON error"),
+                ("prose", open_tag + body("c1") + " and then secret-word", "no closing tag after the JSON"),
+                ("no function", open_tag + '{"id": "secret-word"}' + close_tag, "not a function call object")):
+            with self.subTest(name=name):
+                shapes = []
+                calls, _, malformed, _ = m._extract_and_clean_tool_calls(wire, shapes)
+                self.assertEqual((calls, malformed, len(shapes)), ([], 1, 1))
+                self.assertIn(expected, shapes[0])
+                self.assertNotRegex(shapes[0], "secret|terminal|echo")
+        shapes = []
+        m._extract_and_clean_tool_calls(open_tag + '{"id":"c1","function":{"name":"terminal"</invoke>', shapes)
+        self.assertIn("</invoke>", shapes[0])
 
     def test_bare_calls_and_string_arguments_get_the_shell_escape_repair(self):
         # A bare call's arguments are JSON inside a JSON string: a raw \$ or C:\users is invalid in
@@ -1139,14 +1189,13 @@ class AgainstFakeAgent(unittest.TestCase):
         self.assertIn(body, joined)
         self.assertLess(joined.index("START-WORD"), joined.index("filler 750 "))
         self.assertLess(joined.index("filler 750 "), joined.index("END-WORD"))
-        # The final part's whole prompt (the context) plus the ACK parts' uncached input tokens.
-        ack_inputs = _fake_ack_inputs(len(prompts) - 1)
-        self.assertEqual(completion.usage.prompt_tokens, 100 * len(prompts) + ack_inputs)
+        # The final part's prompt is the whole context: it already holds the ACK parts.
+        self.assertEqual(completion.usage.prompt_tokens, 100 * len(prompts))
         self.assertEqual(completion.usage.prompt_tokens_details.cached_tokens, 100 * (len(prompts) - 1))
         self.assertLessEqual(completion.usage.prompt_tokens_details.cached_tokens, completion.usage.prompt_tokens)
         self.assertEqual(completion.usage.completion_tokens, 7 * len(prompts))
         self.assertEqual(completion.usage.completion_tokens_details.reasoning_tokens, 3 * len(prompts))
-        self.assertEqual(completion.usage.total_tokens, 100 * len(prompts) + ack_inputs + 7 * len(prompts))
+        self.assertEqual(completion.usage.total_tokens, 100 * len(prompts) + 7 * len(prompts))
 
     def test_stream_form_clarify_round_trip_through_hermes_tool(self):
         from tools.clarify_tool import clarify_tool
@@ -1358,7 +1407,7 @@ class AgainstFakeAgent(unittest.TestCase):
         prompts = [json.loads(line) for line in Path(log).read_text(encoding="utf-8").splitlines()]
         self.assertGreater(len(prompts), 2)
 
-    def test_split_turn_usage_counts_the_ack_parts_input_tokens(self):
+    def test_split_turn_usage_reports_only_the_final_context(self):
         log = os.path.join(self.tmp, "prompts.jsonl")
         os.environ.update(FAKE_AGY_MAX_BYTES="1200", FAKE_AGY_PROMPT_LOG=log, HERMES_AGY_ACP_MAX_PROMPT_BYTES="2048")
         body = "START\n" + ("ack usage filler line\n" * 180) + "END"
@@ -1368,19 +1417,22 @@ class AgainstFakeAgent(unittest.TestCase):
         prompts = Path(log).read_text(encoding="utf-8").splitlines()
         acks = len(prompts) - 1
         self.assertGreater(acks, 1)
-        # The fake's context grows 100 tokens per prompt, so ACK part t carried a 100 * t prompt
-        # (still logged whole) of which only the uncached input tokens reach Hermes.
+        # The fake's context grows 100 tokens per prompt, so ACK part t carried a 100 * t prompt. Adding
+        # the parts up told Hermes about twice the real context and made it compress early.
         whole = sum(100 * turn for turn in range(1, acks + 1))
-        uncached = _fake_ack_inputs(acks)
-        self.assertGreater(uncached, 0)
-        self.assertIn(f"{acks} ACK prompt(s) used {whole} prompt tokens; their {uncached} uncached input tokens "
-                      "are added to Hermes' usage", "\n".join(captured.output))
-        # Hermes sees the final part's whole prompt plus the ACK parts' input tokens, not the
-        # quadratic sum of every part's full context.
-        self.assertEqual(completion.usage.prompt_tokens, 100 * (acks + 1) + uncached)
-        self.assertLess(completion.usage.prompt_tokens, 100 * (acks + 1) + whole)
+        self.assertIn(f"{acks} ACK prompt(s) used {whole} prompt tokens", "\n".join(captured.output))
+        self.assertEqual(completion.usage.prompt_tokens, 100 * (acks + 1))
         self.assertEqual(completion.usage.prompt_tokens_details.cached_tokens, 100 * acks)
         self.assertEqual(completion.usage.total_tokens, completion.usage.prompt_tokens + 7 * (acks + 1))
+
+    def test_native_tool_round_reports_the_context_once(self):
+        completion = self.client.chat.completions.create(
+            model="gemini-4-neon", messages=[{"role": "user", "content": "NATIVE_TOOL TWO_MODEL_CALLS"}],
+            tools=self._tools(), timeout=60)
+        # Two model calls of 1000 and 1100 context tokens (outputs 7 and 9): agy's sum says 2084.
+        self.assertEqual(completion.usage.prompt_tokens, 1091)
+        self.assertEqual(completion.usage.completion_tokens, 16)
+        self.assertEqual(completion.usage.prompt_tokens_details.cached_tokens, 990)
 
     def _split_body(self, tag: str = "") -> str:
         # Over the 2048-byte test cap, so the request goes out as several parts.
@@ -2234,11 +2286,10 @@ class AgainstFakeAgent(unittest.TestCase):
         self.assertNotIn("_agy_nonce", calls[0].function.arguments)
         self.assertEqual(first.choices[0].finish_reason, "tool_calls")
         self.assertTrue(any("retrying once in the same agy session" in line for line in logs.output))
-        # Both attempts were sent, so Hermes is told both uncached inputs (60 for the first prompt, 100
-        # for the retry), the retry's cached context (100) once, and both outputs.
-        self.assertEqual((first.usage.prompt_tokens, first.usage.completion_tokens), (60 + 100 + 100, 14))
+        # The retry's prompt (200) already holds the first attempt's; both outputs count.
+        self.assertEqual((first.usage.prompt_tokens, first.usage.completion_tokens), (200, 14))
         self.assertEqual(first.usage.prompt_tokens_details.cached_tokens, 100)
-        self.assertEqual(first.usage.total_tokens, 260 + 14)
+        self.assertEqual(first.usage.total_tokens, 200 + 14)
         helper = int(Path(self.pidfile).read_text())
         prompts = self._prompts(log)
         self.assertEqual(len(prompts), 2)
@@ -2263,7 +2314,7 @@ class AgainstFakeAgent(unittest.TestCase):
         self.assertIn("1 malformed tool call block", self._prompts(log)[-1])
         self.assertIsNotNone(self.client._idle)
 
-    def test_in_session_retry_of_a_split_prompt_keeps_the_ack_parts_input(self):
+    def test_in_session_retry_of_a_split_prompt_reports_the_retrys_context(self):
         log = self._prompt_log()
         os.environ["HERMES_AGY_ACP_MAX_PROMPT_BYTES"] = "3000"
         body = "".join(f"filler {i}\n" for i in range(700)) + "AUTHORED MALFORMED_TOOL split-retry"
@@ -2274,10 +2325,8 @@ class AgainstFakeAgent(unittest.TestCase):
         self.assertIn("produced no tool call Hermes could run", prompts[-1])
         acks = len(prompts) - 2  # every prompt but the final part and the retry
         self.assertGreaterEqual(acks, 2)
-        # Prompt t of the session carries 100 * t tokens: the final part's and the retry's uncached
-        # input are 100 each, the retry's cached context is 100 * (acks + 1), and the ACK parts add
-        # their own uncached input on top.
-        self.assertEqual(completion.usage.prompt_tokens, _fake_ack_inputs(acks) + 100 + 100 + 100 * (acks + 1))
+        # Prompt t of the session carries 100 * t tokens and the retry is the last one.
+        self.assertEqual(completion.usage.prompt_tokens, 100 * len(prompts))
         self.assertEqual(completion.usage.prompt_tokens_details.cached_tokens, 100 * (acks + 1))
         self.assertEqual(completion.usage.completion_tokens, 7 * len(prompts))
 
@@ -2448,7 +2497,10 @@ class AgainstFakeAgent(unittest.TestCase):
         fresh = m.AgyACPClient(command=sys.executable, args=[FAKE], acp_cwd=self.tmp)
         try:
             _, out = logged(messages, client=fresh)
-            self.assertIn("reuse miss (no parked session)", out)
+            self.assertIn(f"reuse miss (the parked session on disk was not used: process {os.getpid()} still "
+                          "holds it)", out)
+            _, out = logged(messages, client=fresh, agy_session_scope="why-unseen")
+            self.assertIn("reuse miss (no parked session for this conversation; 1 other conversation(s) parked)", out)
         finally:
             fresh.close()
 
@@ -3114,14 +3166,14 @@ class IsolationHygieneAndIntegration(unittest.TestCase):
 
     @staticmethod
     def _fake_managed(spawns: list):
-        def fake_managed(acp_args, *, omit=frozenset(), cache_root=None):
+        def fake_managed(acp_args, *, omit=frozenset(), cache_root=None, agent="hermes-bridge"):
             spawns.append(frozenset(omit))
             out = list(acp_args)
             injected = []
             if "disable-telemetry" not in omit:
                 out.append("--disable-telemetry")
                 injected.append("disable-telemetry")
-            out.extend(["--agent", "hermes-bridge", "--sandbox", "--include-default-customizations=false"])
+            out.extend(["--agent", agent, "--sandbox", "--include-default-customizations=false"])
             injected.extend(["agent", "sandbox", "include-default-customizations"])
             return out, None, None, None, tuple(injected)
         return fake_managed
@@ -3821,14 +3873,15 @@ class CrossProcessParking(unittest.TestCase):
         self.log = Path(self.tmp) / "prompts.jsonl"
         keys = ("FAKE_AGY_SESSION_STORE", "FAKE_AGY_PROMPT_LOG", "FAKE_AGY_LOAD_FAIL",
                 "HERMES_AGY_ACP_REUSE", "HERMES_AGY_ACP_IDLE_SECONDS", "OPENAI_API_KEY",
-                "FAKE_AGY_SESSION_ID", "FAKE_AGY_LOAD_REPLAY")
+                "FAKE_AGY_SESSION_ID", "FAKE_AGY_LOAD_REPLAY", "HERMES_AGY_ACP_RETAIN_SECONDS",
+                "FAKE_AGY_NO_RESUME", "FAKE_AGY_METHOD_LOG", "HERMES_AGY_ACP_KEEP_HISTORY")
         self._env = {k: os.environ.get(k) for k in keys}
         os.environ["OPENAI_API_KEY"] = "sk-test-not-real"
         os.environ["FAKE_AGY_SESSION_STORE"] = str(self.store)
         os.environ["FAKE_AGY_PROMPT_LOG"] = str(self.log)
-        for key in ("FAKE_AGY_LOAD_FAIL", "HERMES_AGY_ACP_REUSE", "HERMES_AGY_ACP_IDLE_SECONDS",
-                    "FAKE_AGY_SESSION_ID", "FAKE_AGY_LOAD_REPLAY"):
-            os.environ.pop(key, None)
+        for key in keys[2:]:
+            if key != "OPENAI_API_KEY":
+                os.environ.pop(key, None)
         self.enterContext(mock.patch.object(m, "_hermes_cache_root", lambda: self.cache_root))
 
     def tearDown(self):
@@ -3919,10 +3972,11 @@ class CrossProcessParking(unittest.TestCase):
         self.assertEqual(record["pid"], os.getpid())
         self.assertTrue(m._record_holder_alive(record), "the open client still holds its session")
         first_client.close()
-        # Hermes evicted the agent and closed its client: no one here holds the session any more.
-        self.assertFalse(m._record_holder_alive(record))
-        self.assertEqual(json.loads(self._record_path().read_text(encoding="utf-8")), record,
-                         "closing leaves the record file as it was")
+        # Hermes evicted the agent and closed its client: no one here holds the session any more. The
+        # record itself says so, because a plugin update reloads the module and loses its globals.
+        released = json.loads(self._record_path().read_text(encoding="utf-8"))
+        self.assertEqual(released, {**record, "released": True})
+        self.assertFalse(m._record_holder_alive(released))
 
         second_client = self._client()
         try:
@@ -3939,22 +3993,385 @@ class CrossProcessParking(unittest.TestCase):
         self.assertTrue(self._record_path().is_file())
         self.assertFalse(m._record_holder_alive(json.loads(self._record_path().read_text(encoding="utf-8"))))
 
-    def test_parking_again_takes_a_session_back_off_the_released_list(self):
-        record = {"pid": os.getpid(), "session_id": "sess-x"}
-        self.addCleanup(m._set_session_released, "sess-x", False)
-        m._set_session_released("sess-x", True)
-        self.assertFalse(m._record_holder_alive(record))
-        m._set_session_released("sess-x", False)
-        self.assertTrue(m._record_holder_alive(record))
-        self.assertFalse(m._record_holder_alive({"pid": True, "session_id": "sess-x"}))
-        self.assertFalse(m._record_holder_alive({"pid": "1", "session_id": "sess-x"}))
-        # Another live process's record is never treated as released.
-        m._set_session_released("sess-x", True)
-        with mock.patch.object(m, "_pid_alive", return_value=True):
-            self.assertTrue(m._record_holder_alive({"pid": os.getpid() + 1, "session_id": "sess-x"}))
+    def test_a_record_is_held_by_its_live_writer_until_released(self):
+        self.assertTrue(m._record_holder_alive({"pid": os.getpid()}))
+        self.assertFalse(m._record_holder_alive({"pid": os.getpid(), "released": True}))
+        self.assertFalse(m._record_holder_alive({"pid": True}))
+        self.assertFalse(m._record_holder_alive({"pid": "1"}))
+        with mock.patch.object(m, "_pid_alive", return_value=False):
+            self.assertFalse(m._record_holder_alive({"pid": os.getpid() + 1}))
+
+    def test_releasing_never_touches_a_newer_rounds_record(self):
+        m._parked_records_dir().mkdir(parents=True)
+        self._record_path().write_text(json.dumps({"session_id": "newer"}), encoding="utf-8")
+        m._release_parked_record("xproc", "older")
+        m._delete_parked_record("xproc", "older")
+        self.assertEqual(json.loads(self._record_path().read_text(encoding="utf-8")), {"session_id": "newer"})
+        self.assertEqual([p.name for p in self._record_path().parent.iterdir()], [self._record_path().name])
+
+    def test_a_refused_record_says_why(self):
+        first_client, second_client = self._client(), self._client()
+        try:
+            messages, kwargs = self._first_round(first_client)
+            with self.assertLogs(m.logger, level="INFO") as logs:
+                second_client.chat.completions.create(messages=messages, **kwargs)
+        finally:
+            first_client.close()
+            second_client.close()
+        self.assertIn(f"the parked session on disk was not used: process {os.getpid()} still holds it",
+                      "\n".join(logs.output))
+
+    def test_a_restarted_hermes_with_the_same_pid_does_not_hold_the_old_ones_sessions(self):
+        mark = {"HELD": m._process_id(), "LEFT": "0" * 16}
+        for name, held in (("HELD", True), ("LEFT", False)):
+            with self.subTest(name=name):
+                shutil.rmtree(self.cache_root, ignore_errors=True)
+                sids = [f"{digit * 8}-1111-4111-8111-111111111111" for digit in "bcd"]
+                (app_dir, noted), (_, parked), (_, claimed) = map(self._managed_session, sids)
+                m._note_session(app_dir, sids[0])
+                note_path = m._session_note_path(sids[0])
+                note = json.loads(note_path.read_text(encoding="utf-8"))
+                self.assertEqual(note["process"], m._process_id())
+                note_path.write_text(json.dumps({**note, "process": mark[name], "started_at": time.time() - 7200}),
+                                     encoding="utf-8")
+                m._parked_records_dir().mkdir(parents=True)
+                old = {"pid": os.getpid(), "process": mark[name], "app_data_dir": str(app_dir),
+                       "parked_at": time.time() - 2 * m._record_ttl()}
+                self._record_path("a").write_text(json.dumps({**old, "session_id": sids[1]}), encoding="utf-8")
+                self._record_path("b").write_text(json.dumps({**old, "session_id": sids[2]}), encoding="utf-8")
+                with mock.patch.object(m, "_process_id", return_value=mark[name]):
+                    m._claim_path(self._record_path("b"), "claim")
+                self._client()._sweep_parked_records()
+                self.assertEqual([noted.exists(), parked.exists(), claimed.exists()], [held] * 3)
+
+    def test_old_conversations_go_even_after_reuse_is_switched_off(self):
+        sid = "aaaaaaaa-1111-4111-8111-111111111111"
+        app_dir, db = self._managed_session(sid)
+        m._parked_records_dir().mkdir(parents=True)
+        self._record_path("old").write_text(json.dumps({
+            "session_id": sid, "pid": -1, "parked_at": time.time() - 2 * m._record_ttl(),
+            "app_data_dir": str(app_dir)}), encoding="utf-8")
+        os.environ["HERMES_AGY_ACP_REUSE"] = "0"
+        client = self._client()
+        self._first_round(client)
+        client.close()
+        self.assertEqual((db.exists(), list(m._parked_records_dir().iterdir())), (False, []))
+
+    def test_eviction_and_cancel_keep_the_conversation_for_a_later_client(self):
+        def released(scope):
+            return json.loads(self._record_path(scope).read_text(encoding="utf-8")).get("released")
+
+        client = self._client()
+        with mock.patch.object(m, "_PARK_POOL_SIZE", 1):
+            self._first_round(client, scope="evicted")
+            self._first_round(client, scope="cancelled")
+        self.assertEqual((released("evicted"), released("cancelled")), (True, None))
+        client.cancel()
+        self.assertTrue(released("cancelled"))
+        client.close()
+
+    def test_cancel_interrupts_the_reply_before_closing_parked_sessions(self):
+        client, order = self._client(), []
+        self._first_round(client)
+        turn = m._Turn(scope="other")
+        client._answering.append(turn)
+        with mock.patch.object(client, "_interrupt_turn", side_effect=lambda _turn: order.append("interrupt")), \
+                mock.patch.object(client, "_close_channel", side_effect=lambda channel, **_: (
+                    order.append("close"), channel.stack.close())):
+            client.cancel()
+        self.assertEqual(order, ["interrupt", "close"])
+        client._answering.remove(turn)
+        client.close()
+
+    def test_an_interrupted_reply_never_replaces_a_newer_rounds_record(self):
+        sid = "99999999-1111-4111-8111-111111111111"
+        app_dir, db = self._managed_session(sid)
+        m._parked_records_dir().mkdir(parents=True)
+        self._record_path().write_text(json.dumps({"session_id": "newer"}), encoding="utf-8")
+        client = self._client()
+        turn = m._Turn(scope="xproc", boundary={"model": "gemini-4-neon", "messages": [{"role": "user", "content": "x"}],
+                                                "tools": [], "tool_choice": None})
+        turn.channel = m._Continuation(m.contextlib.ExitStack(), {}, None, mock.Mock(stdin=None),
+                                       session_id=sid, app_data_dir=app_dir)
+        client._hand_over(turn)
+        self.assertEqual(json.loads(self._record_path().read_text(encoding="utf-8")), {"session_id": "newer"})
+        self.assertFalse(db.exists(), "nothing would ever resume it")
+
+    def test_a_sweep_spares_a_session_another_client_has_just_taken(self):
+        sid = "66666666-1111-4111-8111-111111111111"
+        app_dir, db = self._managed_session(sid)
+        m._note_session(app_dir, sid)
+        path = m._session_note_path(sid)
+        note = {**json.loads(path.read_text(encoding="utf-8")), "pid": -1, "started_at": time.time() - 7200}
+        path.write_text(json.dumps(note), encoding="utf-8")
+        reads, real_read = [], m._read_parked_record
+
+        def read_then_take(record_path):
+            if record_path == path:
+                reads.append(1)
+                if len(reads) == 2:
+                    m._note_session(app_dir, sid)  # what a client does when it resumes a session
+            return real_read(record_path)
+
+        with mock.patch.object(m, "_read_parked_record", side_effect=read_then_take):
+            m.AgyACPClient._sweep_orphan_sessions()
+        self.assertEqual((len(reads), db.exists()), (2, True))
+
+    def _managed_session(self, sid):
+        """A session with files in a managed app dir, as isolation would leave it."""
+        app_dir = self.cache_root / "gemini" / "app"
+        (app_dir / "conversations").mkdir(parents=True, exist_ok=True)
+        db = app_dir / "conversations" / f"{sid}.db"
+        db.write_text("x", encoding="utf-8")
+        return app_dir, db
+
+    def test_replacing_a_record_deletes_the_conversation_only_it_named(self):
+        old_sid, new_sid = "11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"
+        app_dir, db = self._managed_session(old_sid)
+        client = self._client()
+        channel = m._Continuation(m.contextlib.ExitStack(), {}, None, None, session_id=new_sid, app_data_dir=app_dir,
+                                  scope="xproc", count=1, digest=b"d", message_hashes=("h",))
+        m._parked_records_dir().mkdir(parents=True)
+        previous = {"session_id": old_sid, "pid": os.getpid(), "app_data_dir": str(app_dir), "parked_at": time.time()}
+        for released, survives in ((False, True), (True, False)):
+            with self.subTest(released=released):
+                self._record_path().write_text(json.dumps({**previous, "released": released}), encoding="utf-8")
+                self.assertTrue(client._write_parked_record(channel))
+                self.assertEqual(db.exists(), survives, "a live client still answers on that session")
+                self.assertEqual(json.loads(self._record_path().read_text(encoding="utf-8"))["session_id"], new_sid)
+
+    def test_a_record_its_process_died_holding_is_not_lost(self):
+        sid, newer = ("77777777-1111-4111-8111-111111111111", "88888888-1111-4111-8111-111111111111")
+        app_dir, db = self._managed_session(sid)
+        path, client = self._record_path(), self._client()
+        m._parked_records_dir().mkdir(parents=True)
+
+        def strand(parked_at, pid=-1):
+            path.write_text(json.dumps({"session_id": sid, "pid": -1, "parked_at": parked_at,
+                                        "app_data_dir": str(app_dir)}), encoding="utf-8")
+            with mock.patch.object(m.os, "getpid", return_value=pid if pid > 0 else 2 ** 22 + 1):
+                return m._claim_path(path, "claim")
+
+        claimed = strand(time.time(), pid=os.getpid())
+        client._sweep_parked_records()
+        self.assertTrue(claimed.exists(), "its process is still resuming the session")
+        claimed.unlink()
+        claimed = strand(time.time())
+        client._sweep_parked_records()
+        self.assertEqual((claimed.exists(), path.exists(), db.exists()), (False, True, True))
+        strand(time.time())
+        path.write_text(json.dumps({"session_id": newer, "pid": -1, "parked_at": time.time()}), encoding="utf-8")
+        client._sweep_parked_records()
+        self.assertEqual((json.loads(path.read_text(encoding="utf-8"))["session_id"], db.exists()), (newer, False))
+        app_dir, db = self._managed_session(sid)
+        claimed = strand(time.time())
+        claimed.write_text(json.dumps({**json.loads(claimed.read_text(encoding="utf-8")), "pid": os.getpid()}), encoding="utf-8")
+        path.write_text(json.dumps({"session_id": newer, "pid": -1, "parked_at": time.time()}), encoding="utf-8")
+        client._sweep_parked_records()
+        self.assertEqual((claimed.exists(), db.exists()), (False, True), "the client that parked it is alive")
+        path.unlink()
+        strand(time.time() - 2 * m._record_ttl())
+        client._sweep_parked_records()
+        self.assertEqual((list(path.parent.iterdir()), db.exists()), ([], False))
+
+    def test_sessions_a_dead_process_left_without_a_record_are_deleted(self):
+        sids = {name: f"{digit * 8}-1111-4111-8111-111111111111" for name, digit in
+                (("orphan", "1"), ("parked", "2"), ("live", "3"), ("recent", "4"), ("reused-pid", "6"))}
+        dbs = {}
+        for name, sid in sids.items():
+            app_dir, dbs[name] = self._managed_session(sid)
+            m._note_session(app_dir, sid)
+            note = json.loads(m._session_note_path(sid).read_text(encoding="utf-8"))
+            self.assertEqual((note["pid"], note["session_id"]), (os.getpid(), sid))
+            note.update(pid={"live": os.getpid(), "reused-pid": os.getppid()}.get(name, -1),
+                        started_at=time.time() - {"recent": 0, "reused-pid": 14400}.get(name, 7200))
+            m._session_note_path(sid).write_text(json.dumps(note), encoding="utf-8")
+        m._parked_records_dir().mkdir(parents=True)
+        self._record_path().write_text(json.dumps(
+            {"session_id": sids["parked"], "pid": -1, "parked_at": time.time()}), encoding="utf-8")
+        client = self._client()
+        import psutil
+
+        started = SimpleNamespace(create_time=lambda: time.time() - 10800)  # after the reused pid's note
+        self.enterContext(mock.patch.object(psutil, "Process", lambda _pid: started))
+        with mock.patch.dict(os.environ, HERMES_AGY_ACP_KEEP_HISTORY="1"):
+            client._sweep_parked_records()
+            self.assertTrue(dbs["orphan"].exists())
+        client._sweep_parked_records()
+        self.assertEqual({name for name, db in dbs.items() if db.exists()}, {"parked", "live", "recent"})
+        self.assertFalse(m._session_note_path(sids["orphan"]).exists())
+        # Sessions kept on purpose are never noted, so no later sweep can delete them.
+        with mock.patch.dict(os.environ, HERMES_AGY_ACP_KEEP_HISTORY="1"):
+            m._note_session(app_dir, "55555555-1111-4111-8111-111111111111")
+            m._discard_conversation(app_dir, sids["recent"])
+        self.assertFalse(m._session_note_path("55555555-1111-4111-8111-111111111111").exists())
+        self.assertFalse(m._session_note_path(sids["recent"]).exists())
+        self.assertTrue(dbs["recent"].exists())
+
+    def _wait(self, condition, seconds=10.0):
+        end = time.monotonic() + seconds
+        while not condition() and time.monotonic() < end:
+            time.sleep(0.02)
+        self.assertTrue(condition())
+
+    def test_an_idle_expired_session_is_resumed_from_disk(self):
+        os.environ["HERMES_AGY_ACP_IDLE_SECONDS"] = "0.2"
+        client = self._client()
+        try:
+            messages, kwargs = self._first_round(client)
+            proc = client._idle.proc
+            self._wait(lambda: client._idle is None and proc.poll() is not None)
+            self._wait(lambda: (m._read_parked_record(self._record_path()) or {}).get("released") is True)
+            completion = client.chat.completions.create(messages=messages, **kwargs)
+        finally:
+            client.close()
+        self.assertTrue(completion.choices[0].message.content.startswith("STATE "))
+        self.assertIn("xproc-result", self._prompts()[1])
+        self.assertNotIn("xproc-user", self._prompts()[1])
+
+    def test_retention_zero_deletes_the_session_at_idle_expiry(self):
+        os.environ.update(HERMES_AGY_ACP_IDLE_SECONDS="0.2", HERMES_AGY_ACP_RETAIN_SECONDS="0")
+        client = self._client()
+        try:
+            self._first_round(client)
+            self._wait(lambda: client._idle is None and not self._record_path().exists())
+        finally:
+            client.close()
+
+    def test_retain_seconds_override(self):
+        for raw, expected in (("", 86_400.0), ("0", 0.0), ("60", 60.0), ("-5", 86_400.0), ("x", 86_400.0),
+                              ("nan", 86_400.0), ("1e12", 30 * 86_400.0)):
+            with self.subTest(raw=raw):
+                os.environ["HERMES_AGY_ACP_RETAIN_SECONDS"] = raw
+                self.assertEqual(m.retain_seconds(), expected)
+        os.environ.update(HERMES_AGY_ACP_RETAIN_SECONDS="0", HERMES_AGY_ACP_IDLE_SECONDS="600")
+        self.assertEqual(m._record_ttl(), 600.0)  # a client restart still finds its parked session
+
+    def test_resume_is_preferred_and_load_is_the_fallback(self):
+        log = Path(self.tmp) / "methods.log"
+        os.environ["FAKE_AGY_METHOD_LOG"] = str(log)
+        for index, (no_resume, expected) in enumerate((("", ["session/resume"]), ("1", ["session/load"]),
+                                                       ("fail", ["session/resume", "session/load"]))):
+            with self.subTest(no_resume=no_resume):
+                os.environ["FAKE_AGY_NO_RESUME"] = no_resume
+                first_client, second_client = self._client(), self._client()
+                messages, kwargs = self._first_round(first_client, scope=f"resume-{index}")
+                first_client.close()
+                log.unlink()
+                try:
+                    completion = second_client.chat.completions.create(messages=messages, **kwargs)
+                finally:
+                    second_client.close()
+                self.assertTrue(completion.choices[0].message.content.startswith("STATE "))
+                methods = log.read_text(encoding="utf-8").split()
+                self.assertEqual([x for x in methods if x in ("session/resume", "session/load", "session/new")], expected)
+
+    # ── interrupts ──
+
+    def _interrupted(self, prompt, *, stream_close):
+        """Start *prompt* streaming, interrupt it as Hermes does and close the client."""
+        client = self._client()
+        kwargs = {"model": "gemini-4-neon", "tools": self._tools(), "timeout": 60, "agy_session_scope": "xproc"}
+        messages = [{"role": "user", "content": prompt}]
+        stream = client.chat.completions.create(messages=messages, stream=True, **kwargs)
+        errors = []
+        if stream_close:  # Hermes sees the interrupt between two chunks and drops the stream
+            next(iter(stream))
+            stream.close()
+        else:  # Hermes' monitor thread cancels the client while the worker waits for a chunk
+            def consume():
+                try:
+                    list(stream)
+                except RuntimeError as exc:
+                    errors.append(str(exc))
+
+            worker = threading.Thread(target=consume)
+            worker.start()
+            self._wait(lambda: client._answering and self.log.exists())
+            time.sleep(0.1)
+            started = time.monotonic()
+            client.cancel()
+            worker.join(timeout=10)
+            self.assertLess(time.monotonic() - started, 1.9, "agy was killed by the watchdog, not cancelled")
+            self.assertEqual(errors, ["Antigravity ACP request was cancelled."])
+        self.assertEqual(client._active_processes, set())
+        client.close()
+        return messages, kwargs
+
+    def test_the_round_after_an_interrupt_continues_the_same_session(self):
+        for name, prompt, stream_close, kept in (
+                ("stream closed", "WAIT_CANCEL first-user", True, "partial answer"),
+                ("client cancelled", "WAIT_CANCEL first-user", False, "partial answer"),
+                ("no text yet", "WAIT_CANCEL NO_PARTIAL first-user", False,
+                 "Operation interrupted: waiting for model response (29.8s elapsed).")):
+            with self.subTest(name=name):
+                self.log.unlink(missing_ok=True)
+                messages, kwargs = self._interrupted(prompt, stream_close=stream_close)
+                record = json.loads(self._record_path().read_text(encoding="utf-8"))
+                self.assertEqual((record["interrupted"], record["released"], record["count"]), (True, True, 1))
+                client = self._client()
+                try:
+                    completion = client.chat.completions.create(messages=[
+                        *messages, {"role": "assistant", "content": kept, "finish_reason": "interrupted"},
+                        {"role": "user", "content": "do this instead"}], **kwargs)
+                    self.assertTrue(completion.choices[0].message.content.startswith("STATE "))
+                    prompts = self._prompts()
+                    self.assertEqual(len(prompts), 2)
+                    self.assertIn(m._INTERRUPTED_NOTICE, prompts[1])
+                    self.assertIn(f"Assistant:\n{kept}\n\nUser:\ndo this instead", prompts[1])
+                    self.assertNotIn("first-user", prompts[1])
+                    # The continued session is an ordinary one again.
+                    self.assertFalse(client._idle.interrupted)
+                finally:
+                    client.close()
+
+    def test_an_interrupted_session_only_continues_with_a_new_user_message(self):
+        messages, kwargs = self._interrupted("WAIT_CANCEL CALL_TOOL first-user", stream_close=True)
+        call = {"id": "x", "type": "function", "function": {"name": "skills_list", "arguments": "{}"}}
+        client = self._client()
+        try:
+            with self.assertLogs(m.logger, level="INFO") as logs:
+                client.chat.completions.create(messages=[
+                    {"role": "user", "content": "other-user"}, {"role": "assistant", "content": "", "tool_calls": [call]},
+                    {"role": "tool", "tool_call_id": "x", "content": "r"}], **kwargs)
+        finally:
+            client.close()
+        self.assertIn("the parked session on disk was not used: it cannot continue", "\n".join(logs.output))
+        self.assertIn("other-user", self._prompts()[-1])
+
+    def test_an_agy_that_ignores_the_cancel_is_killed_and_its_session_dropped(self):
+        with mock.patch.object(m, "_CANCEL_GRACE_SECONDS", 0.3):
+            client = self._client()
+            stream = client.chat.completions.create(
+                model="gemini-4-neon", messages=[{"role": "user", "content": "WAIT_CANCEL IGNORE_CANCEL"}],
+                tools=self._tools(), timeout=60, stream=True, agy_session_scope="xproc")
+            next(iter(stream))
+            proc = next(iter(client._active_processes))
+            stream.close()
+            client.close()
+        self.assertIsNotNone(proc.poll())
+        self.assertFalse(self._record_path().exists())
+        self.assertEqual(m._HAND_OVERS, {})
+
+    def test_a_round_started_during_the_hand_over_waits_for_it(self):
+        event = m._HAND_OVERS["xproc"] = threading.Event()
+        self.addCleanup(m._HAND_OVERS.pop, "xproc", None)
+        client = self._client()
+        done = []
+        worker = threading.Thread(target=lambda: done.append(self._first_round(client)))
+        try:
+            worker.start()
+            time.sleep(0.3)
+            self.assertFalse(self.log.exists(), "the round did not wait for the interrupted one's record")
+            m._finish_hand_over("xproc")
+            worker.join(timeout=20)
+            self.assertTrue(done)
+            self.assertTrue(event.is_set())
+        finally:
+            client.close()
 
     def test_replayed_native_calls_on_session_load_are_not_this_rounds(self):
-        os.environ["FAKE_AGY_LOAD_REPLAY"] = "1"
+        os.environ.update(FAKE_AGY_LOAD_REPLAY="1", FAKE_AGY_NO_RESUME="1")
         first_client = self._client()
         messages, kwargs = self._first_round(first_client)
         first_client.close()
@@ -3981,7 +4398,7 @@ class CrossProcessParking(unittest.TestCase):
         first_client.close()
         path = self._record_path()
         stale = json.loads(path.read_text(encoding="utf-8"))
-        stale["parked_at"] = time.time() - 10 * m.idle_seconds()
+        stale["parked_at"] = time.time() - 10 * m._record_ttl()
         path.write_text(json.dumps(stale), encoding="utf-8")
         fresh = dict(stale, session_id="sess-newer", parked_at=time.time())
         real_read = m._read_parked_record
@@ -4002,7 +4419,7 @@ class CrossProcessParking(unittest.TestCase):
         self._first_round(first_client)
         first_client.close()
         record = json.loads(self._record_path().read_text(encoding="utf-8"))
-        record["parked_at"] = time.time() - 10 * m.idle_seconds()
+        record["parked_at"] = time.time() - 10 * m._record_ttl()
         self._record_path().write_text(json.dumps(record), encoding="utf-8")
         m.AgyACPClient(command=sys.executable, args=[FAKE], acp_cwd=self.tmp)._sweep_parked_records()
         self.assertFalse(self._record_path().exists())
@@ -4064,7 +4481,7 @@ class CrossProcessParking(unittest.TestCase):
         messages, kwargs = self._first_round(first_client)
         first_client.close()
         record = json.loads(self._record_path().read_text(encoding="utf-8"))
-        record["parked_at"] = time.time() - m.idle_seconds() - 60
+        record["parked_at"] = time.time() - m._record_ttl() - 60
         self._record_path().write_text(json.dumps(record), encoding="utf-8")
 
         second_client = self._client()
@@ -4076,6 +4493,337 @@ class CrossProcessParking(unittest.TestCase):
         self.assertEqual(completion.choices[0].finish_reason, "tool_calls")
         prompts = self._prompts()
         self.assertIn("Available tools (OpenAI function schema)", prompts[1])
+
+
+class McpTools(unittest.TestCase):
+    """HERMES_AGY_ACP_MCP_TOOLS=1: Hermes' tools reach agy as native tools of a loopback MCP server."""
+
+    LONG = "mcp_server_with_a_very_long_name_that_agy_would_drop_without_a_word"
+
+    def setUp(self):
+        self.tmp = self.enterContext(tempfile.TemporaryDirectory(ignore_cleanup_errors=True))
+        self.log, self.mcp_log = Path(self.tmp) / "prompts.jsonl", Path(self.tmp) / "mcp.jsonl"
+        self.enterContext(mock.patch.dict(os.environ, {
+            "HERMES_AGY_ACP_MCP_TOOLS": "1", "FAKE_AGY_PROMPT_LOG": str(self.log), "FAKE_AGY_MCP_LOG": str(self.mcp_log),
+            "FAKE_AGY_SESSION_STORE": str(Path(self.tmp) / "sessions.json"), "OPENAI_API_KEY": "sk-test-not-real"}))
+        self.enterContext(mock.patch.object(m, "_hermes_cache_root", lambda: Path(self.tmp) / "cache-root"))
+        # The fake is not started as ``agy acp``, so the managed flags do not apply to it.
+        self.enterContext(mock.patch.object(m.AgyACPClient, "_runs_isolated", lambda _self: True))
+        self.kwargs = {"model": "gemini-4-neon", "timeout": 60, "agy_session_scope": "mcp", "tools": [
+            {"type": "function", "function": {"name": "skills_list", "description": "List skills."}},
+            {"type": "function", "function": {"name": self.LONG, "description": "Long.", "parameters": {
+                "type": "object", "properties": {"n": {"type": "integer"}}}}}]}
+
+    def _client(self):
+        client = m.AgyACPClient(command=sys.executable, args=[FAKE], acp_cwd=self.tmp)
+        self.addCleanup(client.close)
+        return client
+
+    def _read(self, path):
+        return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+    def _first_round(self, client, prompt="MCP_CALLS mcp-user"):
+        user = {"role": "user", "content": prompt}
+        completion = client.chat.completions.create(messages=[user], **self.kwargs)
+        return completion, [user, CrossProcessParking._assistant_row(completion), *(
+            {"role": "tool", "tool_call_id": call.id, "content": f"result-{call.id}"}
+            for call in completion.choices[0].message.tool_calls)]
+
+    def test_a_batch_of_native_calls_goes_to_hermes_and_its_results_come_back(self):
+        client = self._client()
+        with self.assertNoLogs(m.logger, level="WARNING"):
+            completion, messages = self._first_round(client)
+        choice = completion.choices[0]
+        self.assertEqual([(c.id, c.function.name, json.loads(c.function.arguments)) for c in choice.message.tool_calls],
+                         [("acp_call_1", "skills_list", {"n": 1}), ("acp_call_2", self.LONG, {"n": 2})])
+        self.assertEqual((choice.finish_reason, choice.message.content), ("tool_calls", "Looking."))
+        listed, *events = self._read(self.mcp_log)
+        self.assertEqual((listed["tools"][0], listed["eager"]), ("skills_list", ["hermes"]))
+        self.assertLessEqual(len(f"mcp_hermes_{listed['tools'][1]}"), 64)
+        self.assertEqual([e["outcome"] for e in events if "permission" in e], ["allow", "allow"])
+        self.assertEqual({(e["isError"], e["text"]) for e in events if "call" in e}, {(False, _mcp()._QUEUED)})
+
+        server = client._idle.tool_server
+        completion = client.chat.completions.create(messages=messages, **self.kwargs)
+        self.assertTrue(completion.choices[0].message.content.startswith("STATE "))
+        first, second = self._read(self.log)
+        self.assertIn(m._MCP_TOOLS_RULE, first)
+        for text_bridge in ("Available tools (OpenAI function schema)", "_agy_nonce", "you MUST output tool calls"):
+            self.assertNotIn(text_bridge, first)
+            self.assertNotIn(text_bridge, second)
+        self.assertIn(m._reused_mcp_rules(), second)
+        self.assertIn("Result of Hermes tool skills_list (call id acp_call_1):\nresult-acp_call_1", second)
+        self.assertNotIn("mcp-user", second)
+        client.close()
+        with self.assertRaises(OSError):
+            urllib.request.urlopen(server.spec()["url"], timeout=2)
+
+    def test_streaming_hides_what_the_model_says_after_its_calls(self):
+        chunks = list(self._client().chat.completions.create(
+            messages=[{"role": "user", "content": "MCP_CALLS"}], stream=True, **self.kwargs))
+        deltas = [c.choices[0].delta for c in chunks if c.choices]
+        self.assertEqual("".join(d.content or "" for d in deltas), "Looking. ")
+        self.assertEqual([c.function.name for d in deltas for c in d.tool_calls or []], ["skills_list", self.LONG])
+
+    def test_text_markup_never_runs_and_foreign_tools_are_refused(self):
+        client = self._client()
+        with self.assertLogs(m.logger, level="WARNING") as logs:
+            completion, _ = self._first_round(client, "MCP_CALLS MCP_TEXT_CALL MCP_FOREIGN")
+        self.assertEqual([json.loads(c.function.arguments) for c in completion.choices[0].message.tool_calls],
+                         [{"n": 1}, {"n": 2}])
+        self.assertEqual(completion.choices[0].message.content, "Looking.")
+        self.assertIn("ignored 1 <tool_call> block(s)", "\n".join(logs.output))
+        self.assertIsNotNone(client._idle)
+        client.chat.completions.create(messages=[{"role": "user", "content": "MCP_FOREIGN"}],
+                                       **{**self.kwargs, "agy_session_scope": "foreign"})
+        self.assertEqual([e["outcome"] for e in self._read(self.mcp_log) if e.get("permission") in
+                          ("run_command", "mcp_other_skills_list")], ["deny", "deny"])
+
+    def test_an_agy_without_http_mcp_keeps_the_text_bridge(self):
+        os.environ["FAKE_AGY_NO_MCP"] = "1"
+        client = self._client()
+        with self.assertLogs(m.logger, level="WARNING") as logs, \
+                mock.patch.object(m, "_note_session", wraps=m._note_session) as noted:
+            completion, messages = self._first_round(client, "CALL_TOOL")
+        self.assertEqual(noted.call_count, 2, "the session given up on is noted too, so it gets cleaned")
+        self.assertEqual([c.id for c in completion.choices[0].message.tool_calls], ["call_1"])
+        self.assertIn("stay on the text bridge", "\n".join(logs.output))
+        self.assertIsNone(client._idle.tool_server)
+        self.assertIn("_agy_nonce", self._read(self.log)[0])
+        with self.assertNoLogs(m.logger, level="WARNING"):  # not tried again
+            client.chat.completions.create(messages=[{"role": "user", "content": "CALL_TOOL"}],
+                                           **{**self.kwargs, "agy_session_scope": "again"})
+        client.close()
+        with self.assertNoLogs(m.logger, level="WARNING"):  # a later client goes on in the session's own mode
+            self._client().chat.completions.create(messages=messages, **self.kwargs)
+        self.assertNotIn("Available tools (OpenAI function schema)", self._read(self.log)[-1])
+
+    def test_mcp_needs_the_switch_isolation_tools_and_schemas_agy_takes(self):
+        client, turn = self._client(), m._Turn(tools=frozenset({"skills_list"}), tool_schemas=self.kwargs["tools"])
+        self.assertTrue(client._offers_mcp_tools(turn))
+        huge = [{"type": "function", "function": {"name": "skills_list", "description": "x" * _mcp().MAX_SCHEMA_CHARS}}]
+        self.assertFalse(client._offers_mcp_tools(m._Turn(tools=turn.tools, tool_schemas=huge)))
+        many = [{"type": "function", "function": {"name": f"t{n}"}} for n in range(_mcp().MAX_TOOLS + 1)]
+        self.assertFalse(client._offers_mcp_tools(m._Turn(tools=turn.tools, tool_schemas=many)))
+        self.assertFalse(client._offers_mcp_tools(m._Turn()))
+        with mock.patch.object(m.AgyACPClient, "_runs_isolated", lambda _self: False):
+            self.assertFalse(client._offers_mcp_tools(turn))
+        os.environ["HERMES_AGY_ACP_MCP_TOOLS"] = "0"
+        self.assertFalse(client._offers_mcp_tools(turn))
+
+    def test_a_later_client_resumes_the_session_with_its_own_tool_server(self):
+        client = self._client()
+        _, messages = self._first_round(client)
+        client.close()
+        os.environ["HERMES_AGY_ACP_MCP_TOOLS"] = "0"
+        with self.assertLogs(m.logger, level="INFO") as logs:
+            self.assertIsNone(self._client()._adopt_parked(
+                m._Turn(scope="mcp", tools=frozenset({"skills_list"}), tool_schemas=self.kwargs["tools"]), messages, {}))
+            m.logger.info("done")
+        self.assertEqual(len(logs.output), 1)
+        os.environ["HERMES_AGY_ACP_MCP_TOOLS"] = "1"
+        later = self._client()
+        messages[-1]["content"] = "MCP_CALLS again"
+        completion = later.chat.completions.create(messages=messages, **self.kwargs)
+        self.assertEqual(len(completion.choices[0].message.tool_calls), 2)
+        self.assertNotIn("mcp-user", self._read(self.log)[1])
+        self.assertEqual(len([e for e in self._read(self.mcp_log) if "tools" in e]), 2)
+
+    def test_the_server_only_answers_its_own_agy(self):
+        server = self.enterContext(_mcp().ToolServer(self.kwargs["tools"]))
+        spec = server.spec()
+        token = {spec["headers"][0]["name"]: spec["headers"][0]["value"]}
+        self.assertTrue(spec["url"].startswith("http://127.0.0.1:"))
+
+        def post(body, headers, path=""):
+            data = body if isinstance(body, bytes) else json.dumps(body).encode()
+            call = urllib.request.Request(spec["url"] + path, data, {"Content-Type": "application/json", **headers})
+            try:
+                with urllib.request.urlopen(call, timeout=5) as reply:
+                    return reply.status, json.loads(reply.read() or b"null")
+            except urllib.error.HTTPError as exc:
+                return exc.code, None
+
+        listing = {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
+        for name, headers in (("no token", {}), ("wrong token", {"Authorization": "Bearer x"}),
+                              ("non-ascii token", {"Authorization": "Bearer \u00e9"}),
+                              ("rebound host", {**token, "Host": "evil.example"}),
+                              ("browser", {**token, "Origin": "https://evil.example"})):
+            with self.subTest(name=name):
+                self.assertEqual(post(listing, headers), (401, None))
+        self.assertFalse(server.listed.is_set())
+        self.assertEqual(post(listing, token)[0], 200)
+        self.assertEqual(post(listing, token, "/other"), (404, None))
+        self.assertEqual(post([listing], token), (400, None))
+        self.assertEqual(post(b"{", token), (400, None))
+        self.assertEqual(post({"jsonrpc": "2.0", "id": 1, "method": "server/discover"}, token)[1]["error"]["code"], -32601)
+
+        def call(name="skills_list", arguments=None):
+            return post({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                         "params": {"name": name, "arguments": arguments}}, token)[1]["result"]["isError"]
+
+        self.assertTrue(call(), "no request is waiting for calls")
+        quiet = threading.Event()
+        with mock.patch.object(_mcp(), "QUIET_SECONDS", 0.05):
+            server.begin(quiet.set)
+            self.assertTrue(call(), "agy asked no permission for it in this round")
+            server.expect("mcp_hermes_skills_list")
+            self.assertIsNone(server._timer, "nothing queued yet")
+            self.assertTrue(call("not_offered"))
+            self.assertTrue(call(arguments=[1]))
+            self.assertFalse(quiet.wait(0.2), "a refused call is no batch")
+            self.assertFalse(call(arguments={"a": 1}))
+            self.assertTrue(call(arguments={"a": 1}), "one permission, one call")
+            self.assertTrue(quiet.wait(5))
+        self.assertEqual(server.end(), [("skills_list", {"a": 1})])
+        server.begin(quiet.set)
+        server.expect("mcp_hermes_skills_list")
+        self.assertFalse(call())
+        waiting = server._timer
+        server.expect("mcp_hermes_skills_list")
+        self.assertIsNot(server._timer, waiting, "one more call was announced: the quiet time starts over")
+        server.end()
+        server.begin(quiet.set)
+        self.assertTrue(call(), "announced in an earlier round")
+        server.end()
+        self.assertTrue(call())
+        self.assertEqual(server.end(), [])
+
+    def test_idle_connections_are_few_and_short(self):
+        with mock.patch.object(_mcp(), "_CONNECTION_SECONDS", 1.5):
+            server = self.enterContext(_mcp().ToolServer(self.kwargs["tools"]))
+            address = ("127.0.0.1", server._httpd.server_port)
+            idle = [socket.create_connection(address, timeout=5) for _ in range(_mcp()._MAX_CONNECTIONS)]
+            try:
+                before = time.monotonic()
+                with socket.create_connection(address, timeout=5) as one_more:
+                    self.assertEqual(one_more.recv(1), b"")
+                self.assertLess(time.monotonic() - before, 1, "refused at once, not after the time limit")
+                while time.monotonic() - before < 1.2:  # a byte now and then buys no extra time
+                    idle[0].sendall(b"P")
+                    time.sleep(0.3)
+                for connection in idle:
+                    self.assertEqual(connection.recv(1), b"")  # the server's time limit
+                self.assertLess(time.monotonic() - before, 3)
+            finally:
+                for connection in idle:
+                    connection.close()
+        spec = server.spec()
+        call = urllib.request.Request(spec["url"], b'{"jsonrpc":"2.0","id":1,"method":"ping"}',
+                                      {spec["headers"][0]["name"]: spec["headers"][0]["value"]})
+        with urllib.request.urlopen(call, timeout=5) as reply:
+            self.assertEqual((reply.status, reply.headers["Connection"]), (200, "close"))
+
+    def test_managed_args_start_the_mcp_agent(self):
+        root = Path(self.tmp) / "managed"
+        args, *_ = m._managed_acp_args(["acp"], cache_root=root, agent=m._MANAGED_MCP_AGENT_NAME)
+        self.assertEqual(args[args.index("--agent") + 1], "hermes-bridge-mcp")
+        text = (root / "gemini" / "config" / "agents" / "hermes-bridge-mcp.md").read_text(encoding="utf-8")
+        self.assertIn("tools: []", text)
+        self.assertNotIn("<tool_call>", text)
+
+
+class SharedLogin(unittest.TestCase):
+    """Every agy shares one login, which a starting agy may renew and write back to the OS keychain."""
+
+    def setUp(self):
+        self.tmp = self.enterContext(tempfile.TemporaryDirectory(ignore_cleanup_errors=True))
+        self.log, self.prompts = Path(self.tmp) / "starts.log", Path(self.tmp) / "prompts.jsonl"
+        self.enterContext(mock.patch.dict(os.environ, {
+            "FAKE_AGY_START_LOG": str(self.log), "FAKE_AGY_PROMPT_LOG": str(self.prompts),
+            "FAKE_AGY_SIGN_IN_SECONDS": "0.6"}))
+
+    def _client(self):
+        client = m.AgyACPClient(command=sys.executable, args=[FAKE], acp_cwd=self.tmp)
+        self.addCleanup(client.close)
+        return client
+
+    def _ask(self, client, errors=None):
+        try:
+            return client.chat.completions.create(
+                model="gemini-4-neon", messages=[{"role": "user", "content": "hi"}], timeout=30,
+                agy_session_scope="login")
+        except RuntimeError as exc:
+            if errors is None:
+                raise
+            errors.append(str(exc))
+
+    def _events(self):
+        return [line.split()[0] for line in self.log.read_text(encoding="utf-8").splitlines()] if self.log.exists() else []
+
+    def _wait_for(self, event):
+        deadline = time.monotonic() + 20
+        while event not in self._events() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertIn(event, self._events())
+
+    def test_agy_processes_sign_in_one_at_a_time(self):
+        clients = [self._client() for _ in range(3)]
+        threads = [threading.Thread(target=self._ask, args=(client,)) for client in clients]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(30)
+        self.assertEqual(self._events(), ["start", "signed-in"] * 3)
+        self.assertTrue(all(client._idle for client in clients), "the turn ends with the start, not with the session")
+
+    def test_an_interrupt_lets_a_starting_agy_finish_signing_in(self):
+        client, errors = self._client(), []
+        worker = threading.Thread(target=self._ask, args=(client, errors))
+        worker.start()
+        self._wait_for("start")
+        before = time.monotonic()
+        client.cancel()
+        self.assertLess(time.monotonic() - before, 0.4, "the interrupt itself does not wait")
+        worker.join(10)
+        self.assertEqual(self._events(), ["start", "signed-in"])
+        self.assertEqual(len(errors), 1)
+        self.assertFalse(self.prompts.exists(), "nothing is sent to an interrupted session")
+        self.assertFalse(client._active_processes)
+
+    def test_closing_waits_for_the_sign_in_but_not_for_a_hung_agy(self):
+        for seconds, grace, expected in (("0.6", 5.0, ["start", "signed-in"]), ("30", 0.3, ["start"])):
+            with self.subTest(seconds=seconds), mock.patch.object(m, "_SIGN_IN_GRACE_SECONDS", grace):
+                self.log.unlink(missing_ok=True)
+                os.environ["FAKE_AGY_SIGN_IN_SECONDS"] = seconds
+                client, errors = self._client(), []
+                worker = threading.Thread(target=self._ask, args=(client, errors))
+                worker.start()
+                self._wait_for("start")
+                client.close()
+                worker.join(10)
+                self.assertFalse(worker.is_alive())
+                self.assertEqual(self._events(), expected)
+
+    def test_a_start_that_times_out_waits_only_for_the_sign_in(self):
+        os.environ["FAKE_AGY_SIGN_IN_SECONDS"] = "1.2"
+        before = time.monotonic()
+        with self.assertRaises(TimeoutError):
+            self._client().list_models(timeout_seconds=0.8)
+        self.assertLess(time.monotonic() - before, 4)
+        self.assertEqual(self._events(), ["start", "signed-in"])
+        self.log.unlink()
+        os.environ["FAKE_AGY_SIGN_IN_SECONDS"] = "30"
+        before = time.monotonic()
+        with mock.patch.object(m, "_SIGN_IN_SECONDS", 0.5), self.assertRaises(TimeoutError):
+            self._client().list_models(timeout_seconds=0.8)
+        self.assertLess(time.monotonic() - before, 4, "an agy that hangs gets no extra time")
+
+    def test_a_start_does_not_wait_forever_for_its_turn(self):
+        with m._startup_turn():
+            before = time.monotonic()
+            with m._startup_turn(stopped=lambda: True):
+                pass
+            with mock.patch.object(m, "_STARTUP_TURN_SECONDS", 0.2), m._startup_turn():
+                pass
+            self.assertLess(time.monotonic() - before, 2)
+        with mock.patch.object(m, "_startup_lock_path", lambda: Path(self.tmp) / "starts.log" / "no-dir" / "lock"):
+            self.log.write_text("", encoding="utf-8")
+            with m._startup_turn():
+                pass
+        with self.assertRaises(OSError):  # an error of the start itself is not taken for a lock problem
+            with m._startup_turn():
+                raise OSError("start failed")
 
 
 if __name__ == "__main__":

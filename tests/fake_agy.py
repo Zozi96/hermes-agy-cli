@@ -11,12 +11,21 @@ Process (like agy's own helpers) and writes its pid there; ``FAKE_AGY_HANG=1`` m
 ``FAKE_AGY_MODE_PIN=fail|ignore`` makes the mode change error out or be silently ignored.
 ``FAKE_AGY_SESSION_STORE`` names a JSON file used as the on-disk session store (like agy's
 own conversation persistence): ``session/new`` registers the session there and
-``session/load`` resumes a registered one from any later fake process, at default
-model/thought_level/mode like real agy; an unknown id (or ``FAKE_AGY_LOAD_FAIL=1``) fails
-with -32002.
+``session/resume`` or ``session/load`` resumes a registered one from any later fake process, at
+default model/thought_level/mode like real agy; an unknown id (or ``FAKE_AGY_LOAD_FAIL=1``) fails
+with -32002. ``FAKE_AGY_NO_RESUME=1`` does not advertise ``session/resume`` (an older agy) and
+``FAKE_AGY_NO_RESUME=fail`` advertises it but fails it. ``FAKE_AGY_METHOD_LOG`` appends every method.
+A prompt containing ``WAIT_CANCEL`` streams a first piece and then answers only ``session/cancel``
+(``IGNORE_CANCEL``: not even that).
+With an HTTP MCP server in ``session/new`` it connects like real agy (``FAKE_AGY_NO_MCP=1``: does not
+advertise the capability and refuses such a server). ``MCP_CALLS`` then calls two of its tools, one after the other and each
+after a permission request, and waits for the cancel; ``MCP_FOREIGN`` asks permission for another tool.
+``FAKE_AGY_MCP_LOG`` appends what the server and the permission requests answered.
 ``FAKE_AGY_ACK_MISSES=N`` answers the first N ACK prompts of part ``FAKE_AGY_ACK_MISS_PART``
 (default 1) with ``FAKE_AGY_ACK_WRONG`` (default ``ACK 10``) instead of the expected ACK, and
 ``FAKE_AGY_LEVEL_LOG`` appends ``{"ack", "thought_level"}`` for every prompt to that file.
+``FAKE_AGY_SIGN_IN_SECONDS`` is how long the first session request takes, like agy's own sign-in;
+``FAKE_AGY_START_LOG`` appends ``start <pid>`` and, once that is over, ``signed-in <pid>``.
 ``FAKE_AGY_LOAD_REPLAY=1`` replays a native ``tool_call`` update while answering ``session/load``.
 """
 
@@ -26,6 +35,7 @@ import re
 import subprocess
 import sys
 import time
+import urllib.request
 
 state = {"model": "gemini-4-neon", "thought_level": "high", "prompts": 0,
          "mode": os.environ.get("FAKE_AGY_MODE", "default"),
@@ -41,6 +51,13 @@ def update(kind, text):
     send({"jsonrpc": "2.0", "method": "session/update",
           "params": {"sessionId": "s1", "update": {"sessionUpdate": kind,
                                                    "content": {"type": "text", "text": text}}}})
+
+
+def usage_update(used, turn_usage=None):
+    body = {"sessionUpdate": "usage_update", "used": used, "size": 1048576}
+    if turn_usage is not None:
+        body["_meta"] = {"antigravity": {"turnUsage": turn_usage}}
+    send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "s1", "update": body}})
 
 
 def _store_path():
@@ -71,7 +88,7 @@ def _store_put(sid, entry):
     os.replace(tmp, path)
 
 
-def result(mid, usage=None):
+def result(mid, usage=None, stop="end_turn"):
     # Like real agy: the context is 100 tokens per prompt so far, and ``inputTokens`` counts only
     # its uncached part, so input + cachedRead + output = totalTokens.
     turn = max(1, state["prompts"])
@@ -81,7 +98,7 @@ def result(mid, usage=None):
         "cachedReadTokens": cached,
         "cachedWriteTokens": 0, "thoughtTokens": 3, "totalTokens": 100 * turn + 7,
     }
-    send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn", "usage": usage or default_usage}})
+    send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": stop, "usage": usage or default_usage}})
 
 
 def error(mid, message):
@@ -95,6 +112,61 @@ def request(method, params, request_id):
         if msg.get("id") == request_id:
             return msg
     return {}
+
+
+def start_log(event):
+    if os.environ.get("FAKE_AGY_START_LOG"):
+        with open(os.environ["FAKE_AGY_START_LOG"], "a", encoding="utf-8") as fh:
+            fh.write(f"{event} {os.getpid()}\n")
+
+
+def sign_in():
+    if not state.get("signed_in"):
+        state["signed_in"] = True
+        time.sleep(float(os.environ.get("FAKE_AGY_SIGN_IN_SECONDS") or 0))
+        start_log("signed-in")
+
+
+mcp = {}
+
+
+def mcp_post(method, params=None, notification=False):
+    body = {"jsonrpc": "2.0", "method": method, "params": params or {}}
+    if not notification:
+        body["id"] = 7
+    headers = {"Content-Type": "application/json", **{h["name"]: h["value"] for h in mcp["headers"]}}
+    call = urllib.request.Request(mcp["url"], json.dumps(body).encode(), headers)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(call, timeout=10) as reply:
+        raw = reply.read()
+    return json.loads(raw).get("result") if raw else None
+
+
+def mcp_connect(params):
+    servers = params.get("mcpServers") or []
+    mcp.clear()
+    if servers:
+        mcp.update(servers[0])
+        mcp_post("initialize", {"protocolVersion": "2025-06-18"})
+        mcp_post("notifications/initialized", notification=True)
+        mcp["tools"] = [tool["name"] for tool in mcp_post("tools/list")["tools"]]
+        mcp_log({"tools": mcp["tools"], "eager": params["_meta"]["antigravity"]["eagerMcpServers"]})
+
+
+def mcp_log(entry):
+    if os.environ.get("FAKE_AGY_MCP_LOG"):
+        with open(os.environ["FAKE_AGY_MCP_LOG"], "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(entry) + "\n")
+
+
+def ask_permission(name, request_id):
+    choices = [{"optionId": "always", "kind": "allow_always"}, {"optionId": "allow", "kind": "allow_once"},
+               {"optionId": "deny", "kind": "reject_once"}]
+    reply = request("session/request_permission", {"toolCall": {"name": name, "toolCallId": name}, "options": choices},
+                    request_id)
+    outcome = (reply.get("result") or {}).get("outcome") or {}
+    mcp_log({"permission": name, "outcome": outcome.get("optionId") or outcome.get("outcome")})
+    return outcome.get("optionId") == "allow"
 
 
 def options():
@@ -148,12 +220,25 @@ if pidfile:
     with open(pidfile, "w", encoding="utf-8") as fh:
         fh.write(str(helper.pid))
 
+start_log("start")
 for line in sys.stdin:
     msg = json.loads(line)
     method, mid, params = msg.get("method"), msg.get("id"), msg.get("params") or {}
+    if os.environ.get("FAKE_AGY_METHOD_LOG"):
+        with open(os.environ["FAKE_AGY_METHOD_LOG"], "a", encoding="utf-8") as fh:
+            fh.write(f"{method}\n")
+    if method.startswith("session/"):
+        sign_in()
+    if params.get("mcpServers") and os.environ.get("FAKE_AGY_NO_MCP") == "1":
+        error(mid, "Invalid params: unsupported MCP server type http")
+        continue
     if method == "initialize":
-        send({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1,
-                                                      "agentCapabilities": {"loadSession": True}}})
+        capabilities = {"loadSession": True}
+        if os.environ.get("FAKE_AGY_NO_RESUME") != "1":
+            capabilities["sessionCapabilities"] = {"resume": {}}
+        if os.environ.get("FAKE_AGY_NO_MCP") != "1":
+            capabilities["mcpCapabilities"] = {"http": True}
+        send({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1, "agentCapabilities": capabilities}})
     elif method == "session/new":
         fail_flag = os.environ.get("FAKE_AGY_FAIL_ON_FLAG", "").strip()
         if fail_flag and any(arg == fail_flag or arg.startswith(fail_flag + "=") for arg in sys.argv[1:]):
@@ -164,8 +249,11 @@ for line in sys.stdin:
         sid = os.environ.get("FAKE_AGY_SESSION_ID", "s1")
         state["session_id"] = sid
         _store_put(sid, {"prompts": 0})
+        mcp_connect(params)
         send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": sid, "configOptions": options()}})
-    elif method == "session/load":
+    elif method == "session/resume" and os.environ.get("FAKE_AGY_NO_RESUME"):
+        error(mid, "Failed to read session; retry, or load it with session/load")
+    elif method in ("session/load", "session/resume"):
         sid = str(params.get("sessionId") or "")
         known = sid in _store_load() if _store_path() else sid == state.get("session_id", "s1")
         if os.environ.get("FAKE_AGY_LOAD_FAIL") == "1" or not known:
@@ -173,13 +261,14 @@ for line in sys.stdin:
                   "error": {"code": -32002, "message": f"Session not found: {sid}"}})
             continue
         state["session_id"] = sid
-        if os.environ.get("FAKE_AGY_LOAD_REPLAY") == "1":
+        if os.environ.get("FAKE_AGY_LOAD_REPLAY") == "1" and method == "session/load":
             # ACP agents replay the loaded conversation as session/update notifications, earlier
             # rounds' native tool calls included.
             replayed = {"sessionUpdate": "tool_call", "toolCallId": "old_native", "title": "manage_task",
                         "kind": "other", "status": "completed"}
             send({"jsonrpc": "2.0", "method": "session/update",
                   "params": {"sessionId": sid, "update": replayed}})
+        mcp_connect(params)
         # Like real agy, the resumed session is served at default model/thought_level/mode:
         # this process's state was never reconfigured.
         send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": sid, "configOptions": options()}})
@@ -397,6 +486,35 @@ for line in sys.stdin:
             update("agent_message_chunk", open_tag + " {")
             result(mid)
             continue
+        if "MCP_CALLS" in text and mcp:
+            update("agent_message_chunk", "Looking. ")
+            if "MCP_TEXT_CALL" in text:
+                update("agent_message_chunk", xml_call(tool_call("skills_list", {"from": "text"}, "text_1")))
+            for number, name in enumerate(mcp["tools"][:2], 1):
+                send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "s1", "update": {
+                    "sessionUpdate": "tool_call", "toolCallId": f"c{number}", "name": f"mcp_hermes_{name}",
+                    "title": f"Run mcp_hermes_{name}"}}})
+                if ask_permission(f"mcp_hermes_{name}", 910 + number):
+                    answer = mcp_post("tools/call", {"name": name, "arguments": {"n": number}})
+                    mcp_log({"call": name, "isError": answer["isError"], "text": answer["content"][0]["text"]})
+                time.sleep(0.02)
+            update("agent_message_chunk", "The tools said queued. ")
+            for waiting in sys.stdin:
+                if json.loads(waiting).get("method") == "session/cancel":
+                    break
+            result(mid, stop="cancelled")
+            continue
+        if "MCP_FOREIGN" in text:
+            ask_permission("run_command", 920)
+            ask_permission("mcp_other_skills_list", 921)
+        if "WAIT_CANCEL" in text:
+            if "NO_PARTIAL" not in text:
+                update("agent_message_chunk", "partial answer ")
+            for waiting in sys.stdin:
+                if json.loads(waiting).get("method") == "session/cancel" and "IGNORE_CANCEL" not in text:
+                    result(mid, stop="cancelled")
+                    break
+            continue
         if "CLOSE_BLOCK" in text:
             update("agent_message_chunk", "first delta")
             time.sleep(600)
@@ -418,6 +536,17 @@ for line in sys.stdin:
                       "kind": "other", "status": "completed"}
             send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "s1", "update": native}})
             reply = xml_call(tool_call("skills_list", {}, "after_native"))
+            if "TWO_MODEL_CALLS" in text:
+                # Like real agy: one usage_update per model call, cumulative turnUsage, and the
+                # prompt's own usage summing both calls.
+                usage_update(0)
+                usage_update(1000, {"inputTokens": 993, "outputTokens": 7, "cachedReadTokens": 0})
+                total = {"inputTokens": 1094, "outputTokens": 16, "cachedReadTokens": 990,
+                         "cachedWriteTokens": 0, "thoughtTokens": 3, "totalTokens": 2100}
+                usage_update(1100, total)
+                update("agent_message_chunk", reply)
+                result(mid, total)
+                continue
         elif "CALL_WITH_ARGS" in text:
             reply = xml_call(tool_call("skills_list", {"query": "args-marker", "content": "x" * 500}, "with_args"))
         elif "BARE_TOOL" in text:

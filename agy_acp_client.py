@@ -11,12 +11,14 @@ Verified against agy 1.5.31 (Windows and Linux builds share the ACP surface):
   accepted and mapped onto ``model`` + ``thought_level``.
 - ``session/prompt`` returns ``{"stopReason", "usage": {inputTokens, outputTokens,
   cachedReadTokens, cachedWriteTokens, thoughtTokens, totalTokens}}``.
-- ``session/load`` resumes a session in a NEW process (``initialize`` advertises
-  ``loadSession``): agy persists the conversation on disk, so it survives the child's
-  death — even a graceful ``session/close`` — and an unknown id fails cleanly with
-  -32002. The loaded session returns the full ``session/new`` shape but at agy's
-  DEFAULT model/thought_level/mode (parked config is not restored), and the load does
-  not check the cwd: both are re-established by this client (setup re-run, digest check).
+- ``session/resume`` (1.6.x) and ``session/load`` resume a session in a NEW process: agy
+  persists the conversation on disk, so it survives the child's death — even a graceful
+  ``session/close`` — and an unknown id fails cleanly. ``session/load`` also replays the
+  whole conversation as updates. The resumed session returns the full ``session/new`` shape
+  but at agy's DEFAULT model/thought_level/mode (parked config is not restored), and neither
+  checks the cwd: both are re-established by this client (setup re-run, digest check).
+- ``session/cancel`` ends the prompt in flight with ``stopReason: cancelled`` in about 10 ms;
+  the session keeps that prompt and can be continued or resumed.
 
 The base :class:`agent.acp_client.ACPClient` (Hermes' public base for ``external_process``
 providers) owns the session lifecycle, the fs bridge and the ``<tool_call>`` text bridge. This
@@ -48,9 +50,11 @@ import signal
 import sqlite3
 import stat
 import subprocess
+import sys
 import tempfile
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -90,6 +94,7 @@ from ._agy_envelope import (
     _strip_leaked_envelope,
     _strip_leaked_envelopes,
 )
+from ._agy_mcp import ToolServer, fits as _tools_fit_mcp
 from ._agy_toolcalls import (
     _BARE_TOOL,
     _BARE_TOOL_HEAD,
@@ -171,6 +176,24 @@ _PART_HEADER_RESERVE = 400
 # foreground command for up to 600 s and one batch can chain several, so 300 s expired right as
 # 300 s test runs ended. ``HERMES_AGY_ACP_IDLE_SECONDS`` overrides.
 _IDLE_SECONDS = 1800.0
+# How long a session whose agy child was closed can still be resumed from agy's files on disk. Past
+# the provider's cache life a resume saves no cached tokens, but it still saves resending a long
+# transcript in parts. ``HERMES_AGY_ACP_RETAIN_SECONDS`` overrides; 0 deletes it at idle expiry.
+_RETAIN_SECONDS = 86_400.0
+_MAX_RETAIN_SECONDS = 30 * 86_400.0
+# How long an interrupted reply may take to stop after ``session/cancel`` before agy is killed
+# (it answers in about 10 ms).
+_CANCEL_GRACE_SECONDS = 2.0
+# A session of a dead Hermes process that no record names is deleted only after this long, so one
+# being resumed right now is never touched.
+_ORPHAN_GRACE_SECONDS = 600.0
+# How long an agy that must stop may still take to finish signing in (about 1 s when it renews the login).
+_SIGN_IN_GRACE_SECONDS = 5.0
+_SIGN_IN_SECONDS = 10.0  # an agy silent for this long since its start hangs: it gets no such moment
+# How long a start waits for the agy started before it to finish signing in; then it starts anyway.
+_STARTUP_TURN_SECONDS = 15.0
+# agy has read the MCP tool list by the time it answers ``session/new``; this only bounds a surprise.
+_MCP_CONNECT_SECONDS = 10.0
 # Parked sessions kept per client, one per session scope; the least recently parked is evicted.
 _PARK_POOL_SIZE = 4
 _REUSE_OFF = {"0", "false", "no", "off"}
@@ -246,6 +269,7 @@ _LOG_KEEP_COUNT = 20
 _MANAGED_APP_DATA_DIR = "antigravity-hermes"
 _MANAGED_CLI_DIR = "hermes-acp"
 _MANAGED_AGENT_NAME = "hermes-bridge"
+_MANAGED_MCP_AGENT_NAME = "hermes-bridge-mcp"
 _HERMES_FORMAT_OVERRIDE = (
     "Follow Hermes' formatting rules, not Antigravity IDE rules: do not create file:// markdown links "
     "(reference files as plain inline code like path:line) and do not write Antigravity artifacts."
@@ -262,6 +286,21 @@ _BRIDGE_AGENT_MD = (
     "transcript. Answer directly or emit Hermes <tool_call> blocks when tools are offered. "
     "You have no native tools: never invoke an Antigravity tool (manage_task included); Hermes never "
     "sees such a call and each one costs an extra model call. "
+    "Ignore Antigravity IDE formatting rules (such as file:// markdown links or Antigravity artifacts); "
+    "follow Hermes' formatting rules instead.\n"
+)
+# The same agent for a session whose Hermes tools arrive over MCP (HERMES_AGY_ACP_MCP_TOOLS).
+_BRIDGE_MCP_AGENT_MD = (
+    "---\n"
+    f"name: {_MANAGED_MCP_AGENT_NAME}\n"
+    "description: Hermes Agent ACP bridge with Hermes tools over MCP\n"
+    "tools: []\n"
+    "mainAgent: true\n"
+    "subagent: false\n"
+    "---\n"
+    "You are an inference backend for Hermes Agent. Follow Hermes' instructions and conversation "
+    "transcript. Answer directly or call the mcp_hermes_* tools, which are Hermes' own. Never invoke any "
+    "other tool (manage_task included): Hermes never sees such a call and each one costs an extra model call. "
     "Ignore Antigravity IDE formatting rules (such as file:// markdown links or Antigravity artifacts); "
     "follow Hermes' formatting rules instead.\n"
 )
@@ -307,6 +346,10 @@ class _Continuation:
     # ("" when unknown): a split prompt drops to low for its ACK parts and restores this one.
     thought_levels: tuple[str, ...] = ()
     thought_level: str = ""
+    # The reply after the parked messages was cut short: Hermes may add what it kept of it.
+    interrupted: bool = False
+    # Set when Hermes' tools reach this session over MCP instead of as <tool_call> text.
+    tool_server: ToolServer | None = None
 
 
 @dataclass
@@ -348,10 +391,23 @@ class _Turn:
     source_messages: Any = None
     # Native agy tools the model ran this round (names); the next round of the session is told.
     native_tools: list[str] = field(default_factory=list)
+    # ``usage_update`` notifications of the prompt in flight, one per model call (see _context_usage).
+    usage_updates: list[tuple[int, dict[str, Any]]] = field(default_factory=list)
     # Per-message hashes of the parked prefix this turn's tail check already verified, and how
     # many messages they cover: parking reuses them instead of re-hashing the whole prefix.
     prefix_hashes: tuple[str, ...] = ()
     prefix_count: int = 0
+    # The final prompt is waiting for its answer, so an interrupt can stop it with ``session/cancel``;
+    # ``interrupted`` once one did. ``boundary`` is what the session then holds, as digest inputs.
+    answering: bool = False
+    interrupted: bool = False
+    boundary: dict[str, Any] = field(default_factory=dict)
+    # The session's MCP server and the calls the model queued on it this round.
+    tool_server: ToolServer | None = None
+    mcp_calls: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
+    tool_schemas: list[Any] = field(default_factory=list)
+    # Why a record found on disk was not resumed, for the reuse-miss log line.
+    adopt_miss: str = ""
 
 
 _TURN: contextvars.ContextVar[_Turn | None] = contextvars.ContextVar("agy_cli_turn", default=None)
@@ -368,19 +424,42 @@ def isolation_enabled() -> bool:
     return os.getenv("HERMES_AGY_ACP_ISOLATE", "").strip().lower() not in _ISOLATE_OFF
 
 
+def mcp_tools_enabled() -> bool:
+    """Opt-in: offer Hermes' tools to agy over MCP instead of as text (HERMES_AGY_ACP_MCP_TOOLS=1)."""
+    return os.getenv("HERMES_AGY_ACP_MCP_TOOLS", "").strip().lower() in _KEEP_HISTORY_ON
+
+
 def keep_history_enabled() -> bool:
     return os.getenv("HERMES_AGY_ACP_KEEP_HISTORY", "").strip().lower() in _KEEP_HISTORY_ON
 
 
+def _env_seconds(name: str, default: float, most: float) -> float | None:
+    """*name* as finite seconds of at most *most*, *default* when unset or not a number, ``None`` below zero."""
+    raw = os.environ.get(name, "").strip()
+    try:
+        value = float(raw) if raw else default
+    except ValueError:
+        return default
+    if not math.isfinite(value):
+        return default
+    return min(value, most) if value >= 0 else None
+
+
 def idle_seconds() -> float:
     """How long a parked session waits for the next tool round; ``HERMES_AGY_ACP_IDLE_SECONDS`` overrides."""
-    raw = os.environ.get("HERMES_AGY_ACP_IDLE_SECONDS", "").strip()
-    try:
-        value = float(raw) if raw else _IDLE_SECONDS
-    except ValueError:
-        return _IDLE_SECONDS
     # Capped like the round timer: a huge wait overflows threading and the child would never expire.
-    return min(value, 86_400.0) if math.isfinite(value) and value > 0 else _IDLE_SECONDS
+    return _env_seconds("HERMES_AGY_ACP_IDLE_SECONDS", _IDLE_SECONDS, 86_400.0) or _IDLE_SECONDS
+
+
+def retain_seconds() -> float:
+    """How long a closed session stays resumable on disk; ``HERMES_AGY_ACP_RETAIN_SECONDS`` overrides."""
+    value = _env_seconds("HERMES_AGY_ACP_RETAIN_SECONDS", _RETAIN_SECONDS, _MAX_RETAIN_SECONDS)
+    return _RETAIN_SECONDS if value is None else value
+
+
+def _record_ttl() -> float:
+    """How old a parked record may be and still be resumed."""
+    return max(retain_seconds(), idle_seconds())
 
 
 def max_tool_calls() -> int:
@@ -542,20 +621,15 @@ def _usage(raw: Any) -> Any:
     )
 
 
-def _merge_part_usage(raws: list[Any], *, sum_input: bool = False) -> dict[str, int]:
-    """Combine usage across multipart ``session/prompt`` calls in one agy session.
+def _merge_part_usage(raws: list[Any]) -> dict[str, int]:
+    """Combine usage across the ``session/prompt`` calls of one Hermes round (the ACK parts of a
+    split prompt, or a first attempt and its in-session retry).
 
-    Each part carries the full accumulated session context up to that point, so prompt-side
-    counts come from the last part that reported ``inputTokens`` (avoiding quadratic inflation
-    that triggers premature Hermes compression). Output and reasoning tokens are generated per
-    call and summed across parts; the total is that part's whole prompt (see ``_prompt_tokens``)
-    plus the summed output.
-
-    With ``sum_input`` (the ACK parts of a split prompt, or a first attempt and its in-session
-    retry), ``inputTokens`` — agy's *uncached*
-    prompt tokens, which grow linearly with what each part adds — is summed across every part
-    instead, so the parts' prompt cost reaches Hermes; cached counts still come from the last
-    part, so the full context is not re-counted once per part.
+    Each call re-reads the whole session, so what earlier calls sent is already inside the last
+    one's prompt, as cached or uncached tokens: prompt-side counts come only from the last call
+    that reported them. Hermes compresses on this number, and adding the earlier calls' input
+    once made it compress at half the real threshold. Output and reasoning tokens are generated
+    per call and summed; the total is the prompt (see ``_prompt_tokens``) plus the summed output.
     """
     dicts = [raw for raw in raws if isinstance(raw, dict)]
     if not dicts:
@@ -569,10 +643,6 @@ def _merge_part_usage(raws: list[Any], *, sum_input: bool = False) -> dict[str, 
     for key in prompt_keys:
         if (value := _token_count(prompt_source.get(key))) is not None:
             merged[key] = value
-    if sum_input:
-        inputs = [v for raw in dicts if (v := _token_count(raw.get("inputTokens"))) is not None]
-        if inputs:
-            merged["inputTokens"] = sum(inputs)
     for key in ("outputTokens", "thoughtTokens"):
         values = [v for raw in dicts if (v := _token_count(raw.get(key))) is not None]
         if values:
@@ -582,6 +652,36 @@ def _merge_part_usage(raws: list[Any], *, sum_input: bool = False) -> dict[str, 
     elif (value := _token_count(prompt_source.get("totalTokens"))) is not None:
         merged["totalTokens"] = value
     return merged
+
+
+def _context_usage(raw: Any, updates: list[tuple[int, dict[str, Any]]]) -> Any:
+    """*raw*, the usage of one ``session/prompt``, with its prompt side cut to the last model call's.
+
+    When agy runs a tool of its own it calls the model again inside the same prompt and *raw* sums
+    every call, so the context counts once per call. *updates* are that prompt's ``usage_update``
+    notifications as ``(used, cumulative turnUsage)``; ``used`` is the context after a call, its
+    output included (verified live against agy 1.6.1). With one call *raw* is already right.
+    """
+    if not isinstance(raw, dict) or not updates:
+        return raw
+    used, after = updates[-1]
+    output = _token_count(raw.get("outputTokens")) or 0
+    if used >= _prompt_tokens(raw) + output:
+        return raw
+    before = updates[-2][1] if len(updates) > 1 else {}
+
+    def last_call(key: str) -> int:
+        """The last call's own share of a cumulative count (the whole count when agy sent none)."""
+        total = _token_count(after.get(key))
+        if total is None:
+            total = _token_count(raw.get(key)) or 0
+        return max(total - (_token_count(before.get(key)) or 0), 0)
+
+    prompt = max(used - last_call("outputTokens"), 0)
+    cached = min(last_call("cachedReadTokens"), prompt)
+    written = min(last_call("cachedWriteTokens"), prompt - cached)
+    return {**raw, "inputTokens": prompt - cached - written, "cachedReadTokens": cached,
+            "cachedWriteTokens": written, "totalTokens": prompt + output}
 
 
 # ── long prompts ──────────────────────────────────────────────────────────
@@ -966,11 +1066,28 @@ def _project_tool_results(messages: Any, *, with_arguments: bool = False) -> lis
     return projected
 
 
-def _with_tool_guidance(header: str, tools: frozenset[str], nonce: str = "") -> str:
+_TEXT_TOOLS_RULE = ("Use only the listed Hermes tools via <tool_call> blocks. Do not use native Antigravity tools "
+                    "(manage_task included). ")
+_MCP_TOOLS_RULE = (
+    "Hermes' tools are your native tools named mcp_hermes_<tool>. Act only by calling them; never call any other "
+    "tool (manage_task, list_resources and read_resource included) and never write <tool_call> blocks. Hermes runs "
+    "the calls once your reply ends: each one returns only a note that it is queued, and the real results arrive in "
+    "the next message. So make every call that does not need another's result in the same step. ")
+
+
+def _mcp_header(tool_choice: Any) -> str:
+    """The first prompt's opening for a session whose tools travel over MCP: the base client's one
+    describes the text bridge and lists the schemas agy already has."""
+    header = "You are being used as the inference backend for Hermes.\n\nIf no tool is needed, answer normally."
+    if tool_choice not in (None, "auto"):
+        header += f"\n\nTool choice hint: {json.dumps(tool_choice, ensure_ascii=False)}"
+    return header
+
+
+def _with_tool_guidance(header: str, tools: frozenset[str], nonce: str = "", rule: str = _TEXT_TOOLS_RULE) -> str:
     if not tools:
         return header
-    guidance = ("Use only the listed Hermes tools via <tool_call> blocks. Do not use native Antigravity tools "
-                "(manage_task included). "
+    guidance = (rule +
                 f"Emit at most {max_tool_calls()} tool calls per reply; Hermes discards the rest, so put the "
                 "most useful calls first and prefer targeted searches over sweeps of a home directory. "
                 "Every reply re-reads the whole conversation, so batch independent reads and searches into one "
@@ -996,6 +1113,16 @@ def _native_tools_notice(names: list[str]) -> str:
     return (f"[agy-cli: your previous reply ran native Antigravity tools ({listed}). They are not "
             "Hermes tools: Hermes never sees them and each one costs an extra model call. "
             "Use only Hermes <tool_call> blocks.]")
+
+
+_INTERRUPTED_NOTICE = (
+    "[agy-cli: your previous reply was interrupted before it finished, so none of its tool calls ran and "
+    "Hermes kept at most the text shown below. Do not pick it up again unless the new message asks for it.]")
+
+
+def _reused_mcp_rules() -> str:
+    return ("Tool rules still apply: act only through the mcp_hermes_* tools, at most "
+            f"{max_tool_calls()} calls per reply; their real results arrive in the next message.")
 
 
 def _reused_tool_rules() -> str:
@@ -1149,6 +1276,52 @@ def resolve_agy_executable(command: str | None = None) -> str | None:
     return None
 
 
+def _startup_lock_path() -> Path:
+    """One lock per OS user, whatever the Hermes profile: they all share agy's login."""
+    home = _real_home()
+    return (Path(home) / ".hermes" / "cache" / "agy-cli" if home else _hermes_cache_root()) / "startup.lock"
+
+
+def _try_lock(handle: Any) -> bool:
+    try:
+        if IS_WINDOWS:
+            import msvcrt
+
+            handle.seek(0)
+            getattr(msvcrt, "locking")(handle.fileno(), getattr(msvcrt, "LK_NBLCK"), 1)
+        else:
+            import fcntl
+
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except (BlockingIOError, PermissionError):
+        return False
+    except OSError:  # a filesystem without locks: start without a turn
+        pass
+    return True
+
+
+@contextlib.contextmanager
+def _startup_turn(stopped: Any = lambda: False) -> Any:
+    """Let one agy at a time sign in, across threads and Hermes processes: each start reads the shared
+    login and, near its expiry, renews it and writes it back. Best effort: a start that waited
+    ``_STARTUP_TURN_SECONDS``, or that cannot use the lock file, goes ahead. The lock ends with its holder."""
+    path = _startup_lock_path()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        handle = open(path, "a+b")
+    except OSError as exc:
+        logger.debug("agy starts without taking turns: %s", exc)
+        handle = None
+    if handle is None:
+        yield
+        return
+    with handle:
+        deadline = time.monotonic() + _STARTUP_TURN_SECONDS
+        while not _try_lock(handle) and not stopped() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        yield
+
+
 def agy_setup_status(*, command: str | None = None, timeout: float = 30, **_: Any) -> dict[str, Any]:
     """``{available, logged_in, plan, detail, login_command}`` from ``agy models`` (no inference)."""
     executable = resolve_agy_executable(command)
@@ -1156,9 +1329,10 @@ def agy_setup_status(*, command: str | None = None, timeout: float = 30, **_: An
         return {"available": False, "logged_in": False, "plan": "", "login_command": None,
                 "detail": "Antigravity CLI not found (no `agy` on PATH). Install it or set HERMES_AGY_ACP_COMMAND."}
     try:
-        run = subprocess.run([executable, "models"], env=child_env(), stdin=subprocess.DEVNULL,
-                             capture_output=True, text=True, encoding="utf-8", errors="replace",
-                             timeout=timeout, creationflags=hide_window_flags())
+        with _startup_turn():
+            run = subprocess.run([executable, "models"], env=child_env(), stdin=subprocess.DEVNULL,
+                                 capture_output=True, text=True, encoding="utf-8", errors="replace",
+                                 timeout=timeout, creationflags=hide_window_flags())
         logged_in = run.returncode == 0 and any("\t" in line for line in run.stdout.splitlines())
     except (OSError, subprocess.SubprocessError):
         logged_in = False
@@ -1181,13 +1355,13 @@ def _hermes_cache_root() -> Path:
 # ── cross-process parked-session records ─────────────────────────────────────
 # A parked session lives in its agy child process, which dies with the Hermes process that
 # spawned it — but agy itself persists the conversation on disk and advertises ACP
-# ``session/load`` (verified live against agy 1.5.21: loadSession=true, the conversation
-# survives SIGKILL of the child and even a graceful session/close, and an unknown id is a
-# clean -32002 error). So parking also writes a small record per session scope under the
-# cache root: a later Hermes process whose transcript still matches the record's digest can
-# claim it, ``session/load`` the conversation and send only the delta, exactly like an
-# in-process reuse hit. The record is a cache, never a requirement: every failure along the
-# way falls back to the fresh-session path.
+# ``session/resume`` (1.6.x) and ``session/load`` (verified live against agy 1.5.21 and 1.6.1:
+# the conversation survives SIGKILL of the child and even a graceful session/close, and an
+# unknown id is a clean error). So parking also writes a small record per session scope under
+# the cache root: a later client whose transcript still matches the record's digest can claim
+# it, resume the conversation and send only the delta, exactly like an in-process reuse hit.
+# The record is a cache, never a requirement: every failure along the way falls back to the
+# fresh-session path.
 _PARKED_RECORD_VERSION = 1
 
 
@@ -1234,11 +1408,14 @@ def _pid_alive(pid: int) -> bool:
         return True
 
 
-def _delete_parked_record(scope: str) -> None:
+def _delete_parked_record(scope: str, session_id: str) -> None:
+    """Drop *scope*'s record if it names *session_id*; another session's record stays."""
     if not scope:
         return
-    with contextlib.suppress(OSError):
-        _parked_record_path(scope).unlink(missing_ok=True)
+    path = _parked_record_path(scope)
+    if (_read_parked_record(path) or {}).get("session_id") == session_id:
+        with contextlib.suppress(OSError):
+            path.unlink(missing_ok=True)
 
 
 def _read_parked_record(path: Path) -> dict[str, Any] | None:
@@ -1249,30 +1426,144 @@ def _read_parked_record(path: Path) -> dict[str, Any] | None:
     return record if isinstance(record, dict) else None
 
 
-# Sessions this process parked whose client has since closed: no client here holds them any more,
-# so their records are free to adopt (and to sweep) as if their writer had exited. Parking a
-# session again takes it back off the list.
-_RELEASED_SESSIONS: set[str] = set()
-_RELEASED_LOCK = threading.Lock()
+def _write_private_json(path: Path, data: dict[str, Any]) -> None:
+    _ensure_private_dir(path.parent, _hermes_cache_root())
+    tmp = path.with_name(f".tmp-{os.getpid()}-{secrets.token_hex(4)}")
+    try:
+        tmp.write_text(json.dumps(data), encoding="utf-8")
+        if not IS_WINDOWS:
+            with contextlib.suppress(OSError):
+                os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp.unlink(missing_ok=True)
+        raise
 
 
-def _set_session_released(session_id: str, released: bool) -> None:
-    if not session_id:
+_CLAIM_RE = re.compile(r"(.+\.json)\.[a-z]+-(\d+)-(\d+)-([0-9a-f]{16})-[0-9a-f]{8}")
+
+
+def _process_id() -> str:
+    """This process's own mark. In a container a restarted Hermes often gets the pid of the one that
+    died. Kept on ``sys`` because Hermes reloads this module when the plugin is updated."""
+    return sys.__dict__.setdefault("_agy_cli_process_id", secrets.token_hex(8))
+
+
+def _restore_stranded_claims() -> None:
+    """Put back the records a process took (see ``_claim_path``) and died with, so they expire like any other."""
+    for claimed in list(_parked_records_dir().glob("*.json.*")):
+        match = _CLAIM_RE.fullmatch(claimed.name)
+        if match is None or _writer_alive(int(match[2]), float(match[3]), match[4]):
+            continue
+        path = claimed.with_name(match[1])
+        record = _read_parked_record(claimed) or {}
+        with contextlib.suppress(OSError):
+            if not path.exists():
+                os.replace(claimed, path)
+                continue
+            claimed.unlink()  # raises when another client is quicker
+            if ((_read_parked_record(path) or {}).get("session_id") != record.get("session_id")
+                    and not _record_holder_alive(record)):
+                _discard_conversation(_record_app_dir(record), str(record.get("session_id") or ""))
+
+
+def _claim_path(path: Path, why: str) -> Path | None:
+    """Take *path* for this thread alone by renaming it; ``None`` when someone else got there first."""
+    claimed = path.with_name(f"{path.name}.{why}-{os.getpid()}-{int(time.time())}-{_process_id()}-{secrets.token_hex(4)}")
+    try:
+        os.replace(path, claimed)
+    except OSError:
+        return None
+    return claimed
+
+
+def _release_parked_record(scope: str, session_id: str) -> None:
+    """Mark *scope*'s record as held by no client, so any client may resume *session_id*, one of this
+    same process included (Hermes rebuilds clients when it evicts an agent). The mark lives in the
+    record because Hermes reloads this module when the plugin is updated while the gateway runs."""
+    path = _parked_record_path(scope)
+    claimed = _claim_path(path, "release")
+    if claimed is None:
         return
-    with _RELEASED_LOCK:
-        (_RELEASED_SESSIONS.add if released else _RELEASED_SESSIONS.discard)(session_id)
+    try:
+        record = _read_parked_record(claimed)
+        if record is not None and record.get("session_id") == session_id:
+            claimed.write_text(json.dumps({**record, "released": True}), encoding="utf-8")
+        if not path.exists():  # else a newer round of the conversation parked meanwhile
+            os.replace(claimed, path)
+    except OSError as exc:
+        logger.debug("agy-cli could not release the parked record: %s", exc)
+    finally:
+        with contextlib.suppress(OSError):
+            claimed.unlink(missing_ok=True)
+
+
+def _writer_alive(pid: int, wrote_at: float, process: Any) -> bool:
+    """Whether the process that was *pid* at *wrote_at* still runs, and not a later one with its number."""
+    if pid == os.getpid():
+        return process in (None, _process_id())  # None: written before records carried the mark
+    if not _pid_alive(pid):
+        return False
+    try:
+        import psutil  # a Hermes dependency
+
+        return psutil.Process(pid).create_time() <= wrote_at + 60.0
+    except Exception:
+        return True
 
 
 def _record_holder_alive(record: dict[str, Any]) -> bool:
     """Whether a live client still holds the session *record* names: its writer process is alive
-    and, when that writer is this process, the parking client has not closed it."""
+    and has not released it."""
     writer = record.get("pid")
-    if not isinstance(writer, int) or isinstance(writer, bool) or not _pid_alive(writer):
+    if record.get("released") is True or not isinstance(writer, int) or isinstance(writer, bool):
         return False
-    if writer != os.getpid():
-        return True
-    with _RELEASED_LOCK:
-        return str(record.get("session_id") or "") not in _RELEASED_SESSIONS
+    try:
+        wrote_at = float(record.get("parked_at") or record.get("started_at") or math.inf)
+    except (TypeError, ValueError):
+        wrote_at = math.inf
+    return _writer_alive(writer, wrote_at, record.get("process"))
+
+
+def _record_app_dir(record: dict[str, Any]) -> Path | None:
+    raw = record.get("app_data_dir")
+    return Path(raw) if isinstance(raw, str) and raw else None
+
+
+# One small file per session in agy's managed dir, from its start until its files are deleted. A
+# Hermes process that dies mid-round leaves no parked record, and nothing else would ever name (and
+# clean) that conversation. Sessions kept on purpose (HERMES_AGY_ACP_KEEP_HISTORY) are not listed.
+def _session_note_path(session_id: str) -> Path:
+    return _hermes_cache_root() / "sessions" / f"{session_id}.json"
+
+
+def _note_session(app_data_dir: Path | None, session_id: str) -> None:
+    if app_data_dir is None or keep_history_enabled() or not _UUID_RE.match(session_id):
+        return
+    try:
+        _write_private_json(_session_note_path(session_id), {
+            "session_id": session_id, "pid": os.getpid(), "process": _process_id(), "started_at": time.time(),
+            "app_data_dir": str(app_data_dir)})
+    except (OSError, ValueError) as exc:
+        logger.debug("agy-cli could not note session %s: %s", session_id, exc)
+
+
+# Conversations whose interrupted session is being written to its record right now. A correction
+# sent with the interrupt starts the next round at once, on another client: it waits for the record.
+_HAND_OVERS: dict[str, threading.Event] = {}
+
+
+def _finish_hand_over(scope: str) -> None:
+    event = _HAND_OVERS.pop(scope, None)
+    if event is not None:
+        event.set()
+
+
+def _wait_hand_over(scope: str) -> None:
+    event = _HAND_OVERS.get(scope)
+    if event is not None:
+        event.wait(timeout=_CANCEL_GRACE_SECONDS + 3.0)
 
 
 def _has_symlink_component(path: Path, stop_at: Path) -> bool:
@@ -1397,7 +1688,8 @@ def _prepare_isolated_dirs(base_root: Path | None = None) -> tuple[Path, Path, P
     with _ISOLATED_FS_LOCK:
         for directory in (gemini_dir, workspace_dir, gemini_dir / "config" / "agents", app_data_dir, cli_dir):
             _ensure_private_dir(directory, root)
-        _write_if_changed(gemini_dir / "config" / "agents" / f"{_MANAGED_AGENT_NAME}.md", _BRIDGE_AGENT_MD, root=root)
+        for name, text in ((_MANAGED_AGENT_NAME, _BRIDGE_AGENT_MD), (_MANAGED_MCP_AGENT_NAME, _BRIDGE_MCP_AGENT_MD)):
+            _write_if_changed(gemini_dir / "config" / "agents" / f"{name}.md", text, root=root)
         _write_if_changed(gemini_dir / "config" / "mcp_config.json", json.dumps({"mcpServers": {}}, indent=2) + "\n", root=root)
         strict_text = json.dumps(_STRICT_SETTINGS, indent=2) + "\n"
         _write_if_changed(app_data_dir / "settings.json", strict_text, root=root)
@@ -1436,6 +1728,7 @@ _TRUE_FLAG_VALUES = frozenset({"1", "t", "true", "yes", "on"})
 
 def _managed_acp_args(
     acp_args: list[str], *, omit: frozenset[str] = frozenset(), cache_root: Path | None = None,
+    agent: str = _MANAGED_AGENT_NAME,
 ) -> tuple[list[str], Path | None, Path | None, Path | None, tuple[str, ...]]:
     """Inject private isolation flags for ``agy acp`` without modifying custom wrappers or user dirs.
 
@@ -1482,8 +1775,8 @@ def _managed_acp_args(
         if any(value != _MANAGED_AGENT_NAME for value in agent_values):
             logger.warning("Antigravity ACP replaced a user --agent with the %s bridge agent: Hermes isolation "
                            "runs agy without its native tools (set HERMES_AGY_ACP_ISOLATE=0 to opt out).",
-                           _MANAGED_AGENT_NAME)
-        effective.extend(["--agent", _MANAGED_AGENT_NAME])
+                           agent)
+        effective.extend(["--agent", agent])
         injected.append("agent")
     if "disable-telemetry" not in omit and not _has_flag(effective, "--disable-telemetry", "--disable_telemetry"):
         effective.append("--disable-telemetry")
@@ -1621,7 +1914,9 @@ def _strip_pb_summary_entry(pb_path: Path, session_id: str) -> bool:
 
 def _discard_conversation(app_data_dir: Path | None, session_id: str) -> None:
     """Delete one UUID-validated ACP session's artifacts from our managed isolated app data dir."""
-    _set_session_released(str(session_id or ""), False)  # no longer adoptable
+    if _UUID_RE.match(str(session_id or "").strip().lower()):
+        with contextlib.suppress(OSError):
+            _session_note_path(str(session_id).strip().lower()).unlink(missing_ok=True)
     if app_data_dir is None or keep_history_enabled():
         return
     if os.path.islink(app_data_dir) or not app_data_dir.is_dir():
@@ -1705,11 +2000,12 @@ def fetch_agy_usage(provider: str) -> Any | None:
     if not executable:
         return None
     try:
-        run = subprocess.run([executable, "usage", "--json"], env=child_env(), stdin=subprocess.DEVNULL,
-                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                             text=True, encoding="utf-8", errors="replace",
-                             timeout=_USAGE_FETCH_TIMEOUT_SECONDS,
-                             creationflags=hide_window_flags(), check=True)
+        with _startup_turn():
+            run = subprocess.run([executable, "usage", "--json"], env=child_env(), stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                 text=True, encoding="utf-8", errors="replace",
+                                 timeout=_USAGE_FETCH_TIMEOUT_SECONDS,
+                                 creationflags=hide_window_flags(), check=True)
         if len(run.stdout) > 512_000:
             return None
         payload = json.loads(run.stdout)
@@ -1834,6 +2130,16 @@ def classify_agy_error(
     return None
 
 
+def _send_cancel(proc: subprocess.Popen[str], session_id: str) -> None:
+    """Ask agy to stop the reply in flight. The prompt then returns ``stopReason: cancelled`` and the
+    session keeps the prompt it was answering (verified live against agy 1.6.1, also after a resume)."""
+    message = {"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": session_id}}
+    if proc.stdin is None:
+        raise OSError("agy has no stdin")
+    proc.stdin.write(json.dumps(message) + "\n")
+    proc.stdin.flush()
+
+
 def _send_session_close(
     proc: subprocess.Popen[str], session_id: str, *, request: Any = None, timeout: float = 1.5,
 ) -> None:
@@ -1870,9 +2176,38 @@ def _send_session_close(
         pass
 
 
+def _signing_in(proc: Any) -> bool:
+    """Whether *proc* is an agy that started just now and has not answered ``session/new`` yet."""
+    signed_in = getattr(proc, "agy_signed_in", None)
+    return (isinstance(signed_in, threading.Event) and not signed_in.is_set() and proc.poll() is None
+            and time.monotonic() - proc.agy_started < _SIGN_IN_SECONDS)
+
+
+def _watch_sign_in(signed_in: threading.Event) -> Any:
+    """Look at agy's output for the end of its sign-in: the first answer after the one to ``initialize``."""
+    def look(line: str) -> None:
+        if signed_in.is_set():
+            return
+        try:
+            msg = json.loads(line)
+        except ValueError:
+            return
+        if isinstance(msg, dict) and "id" in msg and "method" not in msg:
+            answer = msg.get("result")
+            if not (isinstance(answer, dict) and "protocolVersion" in answer):
+                signed_in.set()
+    return look
+
+
 def kill_process_tree(proc: subprocess.Popen) -> None:
     """Stop *proc* and everything it started. agy launches helpers that outlive a plain terminate():
-    on Windows ``taskkill /T`` walks the tree; on POSIX the child leads its own process group."""
+    on Windows ``taskkill /T`` walks the tree; on POSIX the child leads its own process group.
+
+    An agy that is still signing in gets a moment to finish: it may be writing a renewed login to the
+    OS keychain through a helper, and one killed at that point left the user signed out."""
+    deadline = time.monotonic() + _SIGN_IN_GRACE_SECONDS
+    while _signing_in(proc) and time.monotonic() < deadline:
+        time.sleep(0.02)
     alive = proc.poll() is None
     if IS_WINDOWS:
         if alive:
@@ -1892,15 +2227,22 @@ def kill_process_tree(proc: subprocess.Popen) -> None:
             proc.stdin.close()
 
 
-class _AutoCloseStream:
-    """Close a subprocess stdout/stderr pipe on the pump thread once EOF arrives."""
+class _McpUnavailable(RuntimeError):
+    """This agy cannot take Hermes' tools over MCP; the text bridge still works."""
 
-    def __init__(self, stream: Any) -> None:
+
+class _AutoCloseStream:
+    """Close a subprocess stdout/stderr pipe on the pump thread once EOF arrives. *look* sees each line first."""
+
+    def __init__(self, stream: Any, look: Any = lambda line: None) -> None:
         self._stream = stream
+        self._look = look
 
     def __iter__(self) -> Any:
         try:
-            yield from self._stream
+            for line in self._stream:
+                self._look(line)
+                yield line
         except (OSError, ValueError, RuntimeError):
             pass
         finally:
@@ -1938,7 +2280,10 @@ class AgyACPClient(ACPClient):
         self._hermes_cwd = self._base_acp_cwd
         # Parked sessions by session scope, least recently parked first (dict order is the LRU order).
         self._parked: dict[str, _Continuation] = {}
+        # Turns whose final prompt is waiting for its answer.
+        self._answering: list[_Turn] = []
         self._unoffered_models: set[str] = set()
+        self._mcp_refused = False  # this agy could not take the tools over MCP: do not try again
 
     @property
     def _idle(self) -> _Continuation | None:
@@ -1965,7 +2310,9 @@ class AgyACPClient(ACPClient):
             logger.warning("%s removed %s from the ACP arguments: it auto-approves native agy "
                            "tools and would bypass Hermes approvals.", self.label, _FORBIDDEN_ACP_ARG)
         omit = turn.omitted_flags if turn is not None else frozenset()
-        acp_args, managed_app, managed_cli, workspace_dir, injected_flags = _managed_acp_args(acp_args, omit=omit)
+        acp_args, managed_app, managed_cli, workspace_dir, injected_flags = _managed_acp_args(
+            acp_args, omit=omit, agent=_MANAGED_MCP_AGENT_NAME if turn is not None and turn.tool_server is not None
+            else _MANAGED_AGENT_NAME)
         if managed_cli is not None:
             _prune_logs(managed_cli)
         command = self._acp_command
@@ -2013,7 +2360,10 @@ class AgyACPClient(ACPClient):
                         with contextlib.suppress(OSError, ValueError, RuntimeError):
                             pipe.close()
             raise RuntimeError("Antigravity ACP request was cancelled while agy was starting.")
-        setattr(proc, "stdout", _AutoCloseStream(proc.stdout))
+        signed_in = threading.Event()
+        setattr(proc, "agy_started", time.monotonic())  # see _signing_in
+        setattr(proc, "agy_signed_in", signed_in)
+        setattr(proc, "stdout", _AutoCloseStream(proc.stdout, _watch_sign_in(signed_in)))
         if proc.stderr is not None:
             setattr(proc, "stderr", _AutoCloseStream(proc.stderr))
         if timing_enabled():
@@ -2031,11 +2381,20 @@ class AgyACPClient(ACPClient):
 
     def _handle_server_message(self, msg: dict[str, Any], **kwargs: Any) -> bool:
         """Note each native agy tool the model starts (a ``tool_call`` session update): Hermes never
-        sees it, and agy spends an extra model call on it inside the round."""
+        sees it, and agy spends an extra model call on it inside the round. Also keep the prompt's
+        ``usage_update`` notifications, which tell those calls apart."""
         params = msg.get("params") if msg.get("method") == "session/update" else None
         update = params.get("update") if isinstance(params, dict) else None
-        if (_PROMPTING.get() and isinstance(update, dict)
-                and str(update.get("sessionUpdate") or "").strip() == "tool_call"):
+        update = update if _PROMPTING.get() and isinstance(update, dict) else {}
+        kind = str(update.get("sessionUpdate") or "").strip()
+        if kind == "usage_update":
+            turn, used = _TURN.get(), _token_count(update.get("used"))
+            if turn is not None and used:  # agy may open a turn with ``used: 0``
+                meta = update.get("_meta")
+                vendor = meta.get("antigravity") if isinstance(meta, dict) else None
+                usage = vendor.get("turnUsage") if isinstance(vendor, dict) else None
+                turn.usage_updates.append((used, usage if isinstance(usage, dict) else {}))
+        elif kind == "tool_call" and not self._own_mcp_tool(update.get("name")):
             # The title is model-chosen text bound for a log line and the next prompt: plain chars only.
             name = str(update.get("title") or update.get("kind") or "unnamed")
             name = " ".join(re.sub(r"[^\w .:/-]", " ", name).split())[:80] or "unnamed"
@@ -2044,7 +2403,45 @@ class AgyACPClient(ACPClient):
             turn = _TURN.get()
             if turn is not None:
                 turn.native_tools.append(name)
+        turn = _TURN.get()
+        if turn is not None and turn.tool_server is not None:
+            if msg.get("method") == "session/request_permission":
+                self._answer_mcp_permission(turn.tool_server, msg, kwargs["process"])
+                return True
+            if kind == "agent_message_chunk" and turn.tool_server.called:
+                return True  # only the model's reaction to the queued notes, cut off a moment later
         return super()._handle_server_message(msg, **kwargs)
+
+    @staticmethod
+    def _own_mcp_tool(name: Any) -> bool:
+        turn = _TURN.get()
+        return turn is not None and turn.tool_server is not None and turn.tool_server.offers(name)
+
+    def _answer_mcp_permission(self, server: ToolServer, msg: dict[str, Any], process: subprocess.Popen[str]) -> None:
+        """Allow, once, a call to one of our own MCP tools during a prompt: the call only queues it for
+        Hermes, which applies its own approvals. Any other permission request is refused."""
+        raw = msg.get("params")
+        params: dict[str, Any] = raw if isinstance(raw, dict) else {}
+        call, options = params.get("toolCall"), params.get("options")
+        name = call.get("name") if isinstance(call, dict) else None
+        allowed = _PROMPTING.get() and server.offers(name)
+        wanted = "allow_once" if allowed else "reject_once"
+        choice = next((option.get("optionId") for option in (options if isinstance(options, list) else [])
+                       if isinstance(option, dict) and option.get("kind") == wanted), None)
+        outcome = {"outcome": "cancelled"} if choice is None else {"outcome": "selected", "optionId": choice}
+        if allowed:
+            server.expect(str(name))
+        self._send_message(process, {"jsonrpc": "2.0", "id": msg.get("id"), "result": {"outcome": outcome}})
+
+    @staticmethod
+    def _send_message(proc: subprocess.Popen[str], message: dict[str, Any]) -> None:
+        if proc.stdin is None:
+            return
+        if _base_send_line is not None:
+            _base_send_line(proc, proc.stdin, message)
+        else:
+            proc.stdin.write(json.dumps(message) + "\n")
+            proc.stdin.flush()
 
     def _digest_parts(self, messages: Any, *, scope: str, model: Any, effort: str | None,
                       tools: Any, tool_choice: Any,
@@ -2112,13 +2509,14 @@ class AgyACPClient(ACPClient):
                        keep_record: bool = False) -> None:
         if channel is None:
             return
-        # keep_record is the client-shutdown path: the parked record (written at park time)
-        # and agy's on-disk conversation both stay, so the next client — in a new Hermes
-        # process, or in this one after Hermes evicted the agent — can adopt the session
-        # with session/load. The session/close above is harmless to that (verified
-        # live: a closed session still loads); the local discard is what would destroy it.
+        # keep_record leaves the parked record and agy's on-disk conversation in place, so the next
+        # client (in a new Hermes process, or in this one) can resume the session. The session/close
+        # above is harmless to that (verified live: a closed session still resumes); the local
+        # discard is what would destroy it. A record naming another session is not this channel's:
+        # then nothing would ever resume or clean this conversation, so it goes.
         keep = bool(keep_record and channel.scope
-                    and _parked_record_path(channel.scope).is_file())
+                    and (_read_parked_record(_parked_record_path(channel.scope)) or {}).get("session_id")
+                    == channel.session_id)
         try:
             if graceful:
                 with contextlib.suppress(Exception):
@@ -2128,14 +2526,11 @@ class AgyACPClient(ACPClient):
                 with contextlib.suppress(Exception):
                     channel.stack.close()
             finally:
-                if not keep:
-                    _delete_parked_record(channel.scope)
+                if keep:
+                    _release_parked_record(channel.scope, channel.session_id)
+                else:
+                    _delete_parked_record(channel.scope, channel.session_id)
                     _discard_conversation(channel.app_data_dir, channel.session_id)
-                elif ((_read_parked_record(_parked_record_path(channel.scope)) or {}).get("session_id")
-                      == channel.session_id):
-                    # Its agy child is gone and no client here holds it: a later client of this
-                    # same process (Hermes rebuilds clients when it evicts an agent) may adopt it.
-                    _set_session_released(channel.session_id, True)
 
     def _close_turn_channel(self, turn: _Turn, *, graceful: bool = False) -> None:
         with self._active_process_lock:
@@ -2178,7 +2573,7 @@ class AgyACPClient(ACPClient):
         if channel is not None:
             # Back in use in this process: the cross-process record must not offer the
             # session to anyone else meanwhile. Parking again rewrites it.
-            _delete_parked_record(scope)
+            _delete_parked_record(scope, channel.session_id)
         return channel
 
     def _detach_all_parked(self) -> list[_Continuation]:
@@ -2220,7 +2615,12 @@ class AgyACPClient(ACPClient):
             if any(str(message.get("role") or "") != "user" for message in extra):
                 return None, "a non-user message follows the parked tool results"
         else:
-            if not tail or any(str(message.get("role") or "") != "user" for message in tail):
+            rest = tail
+            if saved.interrupted:
+                # Hermes puts what it kept of the cut reply (or its own placeholder) before the new message.
+                rest = list(itertools.dropwhile(
+                    lambda message: message.get("role") == "assistant" and not message.get("tool_calls"), tail))
+            if not rest or any(str(message.get("role") or "") != "user" for message in rest):
                 return None, "a non-user message follows the parked reply"
         detail: dict[str, Any] = {}
         digest = self._continuation_digest(messages[:saved.count], scope=turn.scope, model=kwargs.get("model"),
@@ -2283,8 +2683,9 @@ class AgyACPClient(ACPClient):
                             return
                         del self._parked[scope]
                         channel.timer = None
-                    logger.info("%s closing the parked agy session (idle for %.0f s).", self.label, idle_seconds())
-                    self._close_channel(channel)
+                    logger.info("%s closing the parked agy session (idle for %.0f s; resumable from disk for %.0f s).",
+                                self.label, idle_seconds(), retain_seconds())
+                    self._close_channel(channel, keep_record=retain_seconds() > 0)
 
                 timer = threading.Timer(idle_seconds(), expire_idle)
                 timer.daemon = True
@@ -2297,12 +2698,12 @@ class AgyACPClient(ACPClient):
         self._join_timers(stopped_timers)
         for old, why in displaced:
             logger.info("%s closing a parked agy session (%s).", self.label, why)
-            self._close_channel(old)
+            self._close_channel(old, keep_record=old.scope != scope and retain_seconds() > 0)
         if not parked:
             turn.channel = None
             self._close_channel(channel, graceful=not self._turn_stopped(turn))
         elif reuse_enabled():
-            # Offer the session to a future Hermes process (see _adopt_parked). A failed
+            # Offer the session to a later client (see _adopt_parked). A failed
             # record write only loses that chance; parking itself already succeeded.
             self._write_parked_record(channel)
         return parked
@@ -2317,15 +2718,16 @@ class AgyACPClient(ACPClient):
         args, _stripped = sanitize_acp_args(self._acp_args)
         return _short_hash([str(self._acp_command or ""), list(args), isolation_enabled()])
 
-    def _write_parked_record(self, channel: _Continuation) -> None:
+    def _write_parked_record(self, channel: _Continuation) -> bool:
         if not channel.scope or not channel.session_id or not channel.digest:
-            return
+            return False
         record = {
             "version": _PARKED_RECORD_VERSION,
             "scope": channel.scope,
             "session_id": channel.session_id,
             "spawn_key": self._spawn_key(),
             "pid": os.getpid(),
+            "process": _process_id(),
             "parked_at": time.time(),
             "count": channel.count,
             "digest": channel.digest.hex(),
@@ -2336,26 +2738,29 @@ class AgyACPClient(ACPClient):
             "notice": channel.notice,
             "thought_levels": list(channel.thought_levels),
             "thought_level": channel.thought_level,
+            "interrupted": channel.interrupted,
+            "mcp": channel.tool_server is not None,
             "app_data_dir": str(channel.app_data_dir) if channel.app_data_dir is not None else None,
         }
         path = _parked_record_path(channel.scope)
-        _set_session_released(channel.session_id, False)  # a client holds it again
+        previous = _read_parked_record(path)
         try:
-            _ensure_private_dir(path.parent, _hermes_cache_root())
-            tmp = path.with_name(f".tmp-{os.getpid()}-{secrets.token_hex(4)}")
-            tmp.write_text(json.dumps(record), encoding="utf-8")
-            if not IS_WINDOWS:
-                with contextlib.suppress(OSError):
-                    os.chmod(tmp, 0o600)
-            os.replace(tmp, path)
+            _write_private_json(path, record)
         except (OSError, ValueError) as exc:
             logger.debug("%s could not write the cross-process parked record: %s", self.label, exc)
+            return False
+        if (previous is not None and previous.get("session_id") != channel.session_id
+                and not _record_holder_alive(previous)):
+            # The only pointer to that conversation is gone; a live holder cleans up its own.
+            _discard_conversation(_record_app_dir(previous), str(previous.get("session_id") or ""))
         self._sweep_parked_records()
+        return True
 
     def _sweep_parked_records(self) -> None:
-        """Drop records whose TTL ran out under a dead writer, discarding their conversations
-        the way an in-process idle expiry would. Live or unexpired records are untouched."""
+        """Drop expired records no live client holds, and their conversations. Then drop the
+        conversations a dead Hermes process left without a record (see ``_note_session``)."""
         try:
+            _restore_stranded_claims()
             paths = list(_parked_records_dir().glob("*.json"))
         except OSError:
             return
@@ -2365,17 +2770,15 @@ class AgyACPClient(ACPClient):
             if record is None:
                 continue
             try:
-                expired = now - float(record.get("parked_at") or 0) > idle_seconds()
+                expired = now - float(record.get("parked_at") or 0) > _record_ttl()
             except (TypeError, ValueError):
                 continue
             if not expired or _record_holder_alive(record):
                 continue
             # Claim before deleting: another thread may park this scope again between the read
             # above and here, and its fresh record must survive.
-            claimed = path.with_name(f"{path.name}.sweep-{os.getpid()}-{secrets.token_hex(4)}")
-            try:
-                os.replace(path, claimed)
-            except OSError:
+            claimed = _claim_path(path, "sweep")
+            if claimed is None:
                 continue
             try:
                 if _read_parked_record(claimed) != record:
@@ -2383,17 +2786,41 @@ class AgyACPClient(ACPClient):
                         if not path.exists():
                             os.replace(claimed, path)
                     continue
-                app_dir = record.get("app_data_dir")
-                _discard_conversation(
-                    Path(app_dir) if isinstance(app_dir, str) and app_dir else None,
-                    str(record.get("session_id") or ""))
+                _discard_conversation(_record_app_dir(record), str(record.get("session_id") or ""))
             finally:
                 with contextlib.suppress(OSError):
                     claimed.unlink(missing_ok=True)
+        self._sweep_orphan_sessions()
+
+    @staticmethod
+    def _sweep_orphan_sessions() -> None:
+        if keep_history_enabled():
+            return
+        try:
+            notes = list((_hermes_cache_root() / "sessions").glob("*.json"))
+        except OSError:
+            return
+        orphans = []
+        for path in notes:
+            note = _read_parked_record(path)
+            try:
+                age = time.time() - float((note or {}).get("started_at") or 0)
+            except (TypeError, ValueError):
+                continue
+            if note is not None and age > _ORPHAN_GRACE_SECONDS and not _record_holder_alive(note):
+                orphans.append((path, note))
+        if not orphans:
+            return
+        named = {(_read_parked_record(path) or {}).get("session_id") for path in _parked_records_dir().glob("*.json*")}
+        for path, note in orphans:
+            session_id = str(note.get("session_id") or "")
+            # Read again: a client resuming the session now has just put its own pid there.
+            if session_id not in named and _read_parked_record(path) == note:
+                _discard_conversation(_record_app_dir(note), session_id)
 
     def _adopt_parked(self, turn: _Turn, full_messages: list[dict[str, Any]],
                       kwargs: dict[str, Any]) -> tuple[_Continuation, list[dict[str, Any]]] | None:
-        """Claim a previous process's parked record for *turn*'s scope and resume its session.
+        """Claim the parked record for *turn*'s scope and resume its session, whose agy child is gone.
 
         Returns ``(channel, tail)`` exactly like an in-process reuse hit, or ``None`` —
         the turn untouched — whenever the record, the transcript or the resumed session
@@ -2401,18 +2828,16 @@ class AgyACPClient(ACPClient):
         fresh session and the full transcript."""
         scope = turn.scope
         path = _parked_record_path(scope)
-        claimed = path.with_name(f"{path.name}.claim-{os.getpid()}-{secrets.token_hex(4)}")
-        try:
-            os.replace(path, claimed)
-        except OSError:
+        claimed = _claim_path(path, "claim")
+        if claimed is None:
             return None
         started = time.perf_counter()
         try:
             record = _read_parked_record(claimed)
             if record is None:
+                turn.adopt_miss = "its record is unreadable"
                 return None  # corrupt: unusable for anyone, and the claim already removed it
-            app_dir_raw = record.get("app_data_dir")
-            record_app_dir = Path(app_dir_raw) if isinstance(app_dir_raw, str) and app_dir_raw else None
+            record_app_dir = _record_app_dir(record)
             session_id = str(record.get("session_id") or "").strip()
 
             def restore() -> None:
@@ -2424,9 +2849,16 @@ class AgyACPClient(ACPClient):
 
             if (record.get("version") != _PARKED_RECORD_VERSION or record.get("scope") != scope
                     or record.get("spawn_key") != self._spawn_key() or not session_id):
+                turn.adopt_miss = "it was parked under another agy command, isolation setting or plugin version"
+                restore()
+                return None
+            mcp = record.get("mcp") is True  # the session goes on the way it began
+            if mcp and not self._offers_mcp_tools(turn):
+                turn.adopt_miss = "Hermes' tools no longer go over MCP, as they did when it was parked"
                 restore()
                 return None
             if _record_holder_alive(record):
+                turn.adopt_miss = f"process {record.get('pid')} still holds it"
                 restore()
                 return None
             try:
@@ -2440,15 +2872,18 @@ class AgyACPClient(ACPClient):
                 nonces = frozenset(str(item) for item in record.get("nonces") or ())
                 thought_levels = tuple(str(item) for item in record.get("thought_levels") or ())
                 thought_level = str(record.get("thought_level") or "")
-            except (TypeError, ValueError):
+            except (AttributeError, TypeError, ValueError):
+                turn.adopt_miss = "its record is unreadable"
+                _discard_conversation(record_app_dir, session_id)
                 return None
-            if time.time() - parked_at > idle_seconds():
-                logger.info("%s the agy session a previous process parked for this conversation "
-                            "expired %.0f s ago; discarding it.",
-                            self.label, time.time() - parked_at)
+            age = time.time() - parked_at
+            if age > _record_ttl():
+                turn.adopt_miss = f"it was parked {age:.0f} s ago and expired"
                 _discard_conversation(record_app_dir, session_id)
                 return None
             if not digest or count <= 0 or len(message_hashes) != count:
+                turn.adopt_miss = "its record is incomplete"
+                _discard_conversation(record_app_dir, session_id)
                 return None
             detached = _Continuation(
                 stack=contextlib.ExitStack(), session={}, request=None,
@@ -2456,22 +2891,24 @@ class AgyACPClient(ACPClient):
                 session_id=session_id, app_data_dir=record_app_dir, count=count, digest=digest,
                 call_ids=call_ids, message_hashes=message_hashes, context_hashes=context_hashes,
                 notice=str(record.get("notice") or ""), nonces=nonces, scope=scope,
-                thought_levels=thought_levels, thought_level=thought_level)
+                thought_levels=thought_levels, thought_level=thought_level,
+                interrupted=record.get("interrupted") is True)
             tail, miss = self._continuation_tail(detached, full_messages, turn, kwargs)
             if tail is None:
-                logger.info("%s the agy session a previous process parked cannot continue (%s); "
-                            "discarding it.", self.label, miss)
+                turn.adopt_miss = f"it cannot continue: {miss}"
                 _discard_conversation(record_app_dir, session_id)
                 return None
             budget = _timeout_seconds(kwargs.get("timeout"))
             stack = contextlib.ExitStack()
             token = _TURN.set(turn)
+            # Ours from here on, for a sweep of another process that looks at its note right now.
+            _note_session(record_app_dir, session_id)
             try:
                 session, request = self._enter_loaded_session(
-                    stack, budget if budget is not None else 120.0, session_id=session_id, turn=turn)
+                    stack, budget if budget is not None else 120.0, session_id=session_id, turn=turn, mcp=mcp)
             except Exception as exc:
-                logger.info("%s could not resume the parked agy session (%s); starting fresh.",
-                            self.label, exc)
+                turn.adopt_miss = f"agy could not resume it: {exc}"
+                turn.tool_server = None
                 stack.close()
                 _discard_conversation(record_app_dir, session_id)
                 return None
@@ -2482,13 +2919,13 @@ class AgyACPClient(ACPClient):
                 session_id=session_id, app_data_dir=turn.managed_app_data_dir, count=count,
                 digest=digest, call_ids=call_ids, message_hashes=message_hashes,
                 context_hashes=context_hashes, notice=detached.notice, nonces=nonces, scope=scope,
-                thought_levels=thought_levels, thought_level=thought_level)
+                thought_levels=thought_levels, thought_level=thought_level, tool_server=turn.tool_server)
             turn.adopted = True
             if timing_enabled():
-                logger.info("%s timing adopt=%.3fs (session/load)", self.label,
+                logger.info("%s timing adopt=%.3fs", self.label,
                             time.perf_counter() - started)
-            logger.info("%s resumed the agy session a previous process parked for this conversation.",
-                        self.label)
+            logger.info("%s resumed the agy session parked for this conversation %.0f s ago%s.", self.label, age,
+                        ", after an interrupted reply" if detached.interrupted else "")
             return channel, tail
         finally:
             with contextlib.suppress(OSError):
@@ -2499,12 +2936,22 @@ class AgyACPClient(ACPClient):
         """Enter an ACP session context, retrying without the one injected flag agy named as
         unsupported — only that flag, only when Hermes injected it and it is droppable."""
         started = time.monotonic()
-        remaining = timeout_seconds
+
+        def stopped() -> bool:
+            return self._cancelled or (turn is not None and turn.stopped)
+
         while True:
             try:
-                return stack.enter_context(make_context(remaining))
+                with _startup_turn(stopped):
+                    remaining = timeout_seconds - (time.monotonic() - started)
+                    session, request = stack.enter_context(make_context(remaining))
+                if turn is not None:
+                    _note_session(turn.managed_app_data_dir, str(session.get("sessionId") or "").strip())
+                if stopped():  # the process was left to finish signing in; nothing else may run on it
+                    raise RuntimeError("Antigravity ACP request was cancelled while agy was starting.")
+                return session, request
             except RuntimeError as exc:
-                if self._cancelled or (turn is not None and turn.stopped):
+                if stopped():
                     raise
                 if turn is None or not turn.injected_flags:
                     raise
@@ -2522,10 +2969,8 @@ class AgyACPClient(ACPClient):
                         "running agy without Hermes isolation (--agent, --sandbox, "
                         "--include-default-customizations=false). Update agy, or set HERMES_AGY_ACP_ISOLATE=0 "
                         f"to run it unisolated on purpose. agy said: {message}") from exc
-                if math.isfinite(timeout_seconds):
-                    remaining = timeout_seconds - (time.monotonic() - started)
-                    if remaining <= 0:
-                        raise
+                if time.monotonic() - started >= timeout_seconds:
+                    raise
                 logger.warning("%s agy rejected --%s at startup (%s); retrying without that flag only.",
                                self.label, flag, exc)
                 turn.omitted_flags = turn.omitted_flags | {flag}
@@ -2533,23 +2978,25 @@ class AgyACPClient(ACPClient):
                 turn.proc = None
 
     def _enter_loaded_session(self, stack: contextlib.ExitStack, timeout_seconds: float, *,
-                              session_id: str, turn: _Turn | None = None) -> tuple[dict[str, Any], Any]:
-        """``_enter_session`` for a parked session: ``session/load`` instead of ``session/new``."""
+                              session_id: str, turn: _Turn | None = None,
+                              mcp: bool = False) -> tuple[dict[str, Any], Any]:
+        """``_enter_session`` for a parked session: ``session/resume`` or ``session/load``, not ``session/new``."""
+        if turn is not None and mcp:
+            turn.tool_server = stack.enter_context(ToolServer(turn.tool_schemas))
         return self._enter_with_flag_retry(
             stack, timeout_seconds, turn=turn,
-            make_context=lambda remaining: self._loaded_session(session_id, remaining))
+            make_context=lambda remaining: self._own_session(session_id, remaining, turn.tool_server if turn else None))
 
     @contextlib.contextmanager
-    def _loaded_session(self, session_id: str, timeout_seconds: float, *,
-                        allow_file_requests: bool = False) -> Any:
-        """Start one ACP process and resume *session_id* on it (the base ``_session`` shape,
-        with ``session/load`` for ``session/new``). The load itself is bounded by
-        *timeout_seconds*; once it lands, the deadline opens up and the caller's per-round
-        timer governs prompts, exactly like a base session entered for parking."""
+    def _own_session(self, session_id: str, timeout_seconds: float, tool_server: ToolServer | None = None,
+                     *, park: bool = True) -> Any:
+        """Start one ACP process and yield the base ``_session`` shape for what that one cannot do:
+        resume *session_id*, or start a session (no *session_id*) that takes Hermes' tools from
+        *tool_server*. The setup is bounded by *timeout_seconds*; with *park* the deadline then opens
+        up and the caller's per-round timer governs prompts, like a base session entered for parking."""
         proc = self._spawn()
-        stdin = proc.stdin  # _spawn refuses a process without pipes
         inbox: queue.Queue[dict[str, Any]] = queue.Queue()
-        stderr_tail: list[str] = []
+        stderr_tail: deque[str] = deque(maxlen=40)
 
         def _decode(line: str) -> dict[str, Any]:
             try:
@@ -2575,11 +3022,7 @@ class AgyACPClient(ACPClient):
                      reasoning_parts: list[str] | None = None) -> Any:
             request_id = next(request_ids)
             message = {"jsonrpc": "2.0", "id": request_id, "method": method, "params": params}
-            if _base_send_line is not None:
-                _base_send_line(proc, stdin, message)
-            else:
-                stdin.write(json.dumps(message) + "\n")
-                stdin.flush()
+            self._send_message(proc, message)
             exit_deadline = None
             while time.monotonic() < min(deadline[0], exit_deadline or deadline[0]):
                 if exit_deadline is None and proc.poll() is not None:
@@ -2592,7 +3035,7 @@ class AgyACPClient(ACPClient):
                     continue
                 if self._handle_server_message(
                     msg, process=proc, cwd=self._acp_cwd, text_parts=text_parts,
-                    reasoning_parts=reasoning_parts, allow_file_requests=allow_file_requests,
+                    reasoning_parts=reasoning_parts, allow_file_requests=False,
                 ) or msg.get("id") != request_id:
                     continue
                 if "error" in msg:
@@ -2600,7 +3043,7 @@ class AgyACPClient(ACPClient):
                 return msg.get("result")
             if proc.poll() is not None:
                 stderr_pump.join(timeout=1.0)
-                stderr_text = "\n".join(stderr_tail[-40:]).strip()
+                stderr_text = "\n".join(stderr_tail).strip()
                 if (vendor_error := self.early_exit_error(stderr_text)) is not None:
                     raise RuntimeError(vendor_error)
                 raise RuntimeError(f"{self.label} process exited early: {stderr_text or f'exit code {proc.returncode}'}")
@@ -2609,19 +3052,128 @@ class AgyACPClient(ACPClient):
         try:
             init = _request("initialize", _BASE_INITIALIZE_PARAMS) or {}
             capabilities = init.get("agentCapabilities") if isinstance(init, dict) else None
-            if isinstance(capabilities, dict) and capabilities.get("loadSession") is False:
-                raise RuntimeError(f"{self.label} does not advertise ACP session/load.")
-            session = _request("session/load", {"sessionId": session_id, "cwd": self._acp_cwd,
-                                                "mcpServers": []}) or {}
-            if str(session.get("sessionId") or "").strip() != session_id:
-                raise RuntimeError(f"{self.label} did not resume session {session_id}.")
-            deadline[0] = math.inf
+            capabilities = capabilities if isinstance(capabilities, dict) else {}
+            params: dict[str, Any] = {"cwd": self._acp_cwd, "mcpServers": []}
+            unavailable = ""
+            if tool_server is not None:
+                offered = capabilities.get("mcpCapabilities")
+                if isinstance(offered, dict) and offered.get("http"):
+                    # Eager: the tools are offered under their own names, not behind a generic call_mcp_tool.
+                    params.update(mcpServers=[tool_server.spec()],
+                                  _meta={"antigravity": {"eagerMcpServers": ["hermes"]}})
+                else:
+                    unavailable = "does not take MCP servers over HTTP"
+            if session_id:
+                session = self._resume_session(_request, capabilities, {"sessionId": session_id, **params})
+            else:
+                session = _request("session/new", params) or {}
+                if not str(session.get("sessionId") or "").strip():
+                    raise RuntimeError(f"{self.label} did not return a sessionId.")
+            if tool_server is not None and not unavailable and not tool_server.listed.wait(_MCP_CONNECT_SECONDS):
+                unavailable = "did not connect to Hermes' tool server"
+            if unavailable:  # said only now: an agy that has answered above is signed in and can be stopped
+                if (turn := _TURN.get()) is not None:
+                    _note_session(turn.managed_app_data_dir, str(session.get("sessionId") or "").strip())
+                raise _McpUnavailable(f"{self.label} {unavailable}.")
+            if park:
+                deadline[0] = math.inf
             yield session, _request
         finally:
             self._release_process(proc)
 
+    def _resume_session(self, request: Any, capabilities: dict[str, Any], params: dict[str, Any]) -> dict[str, Any]:
+        """Resume ``params["sessionId"]``: with ``session/resume`` when agy offers it, which skips the
+        replay of the whole conversation that ``session/load`` sends, else (or if it fails) with the latter."""
+        session_caps = capabilities.get("sessionCapabilities")
+        methods = ["session/resume"] if isinstance(session_caps, dict) and session_caps.get("resume") is not None else []
+        if capabilities.get("loadSession") is not False:
+            methods.append("session/load")
+        if not methods:
+            raise RuntimeError(f"{self.label} advertises neither ACP session/resume nor session/load.")
+        try:
+            session = request(methods[0], params)
+        except RuntimeError as exc:
+            if len(methods) == 1:
+                raise
+            logger.info("%s %s failed (%s); trying %s.", self.label, methods[0], exc, methods[1])
+            session = request(methods[1], params)
+        session = session if isinstance(session, dict) else {}
+        # The protocol lets the answer leave the id out; one that names another session is wrong.
+        if str(session.get("sessionId") or params["sessionId"]).strip() != params["sessionId"]:
+            raise RuntimeError(f"{self.label} did not resume session {params['sessionId']}.")
+        return {**session, "sessionId": params["sessionId"]}
+
+    # ── interrupts ───────────────────────────────────────────────────────────
+
+    def _begin_answer(self, turn: _Turn) -> None:
+        with self._active_process_lock:
+            if turn.stopped or self._cancelled:
+                raise RuntimeError("Antigravity ACP request was cancelled.")
+            turn.answering = True
+            self._answering.append(turn)
+
+    def _end_answer(self, turn: _Turn) -> None:
+        with self._active_process_lock:
+            turn.answering = False
+            self._answering = [other for other in self._answering if other is not turn]
+
+    def _interrupt_turn(self, turn: _Turn) -> bool:
+        """Stop the reply *turn* waits for with ``session/cancel`` instead of killing agy, so the next
+        round continues the session: ``_run_prompt`` sees the prompt return and hands it over. False
+        when no reply is in flight or its session could not be continued; the caller then kills it."""
+        with self._active_process_lock:
+            if turn.interrupted:
+                return True
+            channel = turn.channel
+            if (not turn.answering or channel is None or not turn.scope or not reuse_enabled() or turn.timed_out
+                    or not turn.ack_ok or not turn.setup_ok or channel.proc.poll() is not None):
+                return False
+            turn.interrupted = True
+            _HAND_OVERS[turn.scope] = threading.Event()
+        watchdog = threading.Timer(_CANCEL_GRACE_SECONDS, lambda: turn.answering and kill_process_tree(channel.proc))
+        watchdog.daemon = True
+        watchdog.start()
+        try:
+            _send_cancel(channel.proc, channel.session_id)
+        except (OSError, ValueError):
+            kill_process_tree(channel.proc)
+        return True
+
+    def _hand_over(self, turn: _Turn) -> None:
+        """Leave an interrupted reply's session on disk for the next round, which may run on another
+        client: Hermes drops the one it cancelled. The record ends before the cut reply."""
+        with self._active_process_lock:
+            channel, turn.channel = turn.channel, None
+        if channel is None:
+            return
+        detail: dict[str, Any] = {}
+        messages = turn.boundary.get("messages") or []
+        digest = self._continuation_digest(**turn.boundary, scope=turn.scope, effort=turn.effort, detail=detail,
+                                           known_hashes=self._known_hashes(turn, messages))
+        channel.scope, channel.count, channel.digest, channel.call_ids = turn.scope, len(messages), digest, ()
+        channel.message_hashes = tuple(detail.get("messages") or ())
+        channel.context_hashes = dict(detail.get("context") or {})
+        channel.interrupted = True
+        channel.notice = " ".join([_INTERRUPTED_NOTICE, *([_native_tools_notice(turn.native_tools)]
+                                                          if turn.native_tools else [])])
+        if turn.nonce:
+            channel.nonces = channel.nonces | {turn.nonce}
+        # This round took the conversation's record when it began: one there now is a newer round's.
+        kept = not _parked_record_path(turn.scope).exists() and self._write_parked_record(channel)
+        logger.info("%s reply interrupted; %s.", self.label,
+                    "the next round resumes its agy session" if kept else "its agy session is not kept")
+        self._close_channel(channel, keep_record=kept)
+
+    @staticmethod
+    def _known_hashes(turn: _Turn, messages: list[Any]) -> tuple[str, ...]:
+        """The parked prefix's hashes this round already verified, when they cover part of *messages*."""
+        known = turn.prefix_hashes
+        return known if known and len(known) == turn.prefix_count <= len(messages) else ()
+
     def cancel(self) -> None:
-        """Latch cancelled and kill the turn's processes.
+        """Latch cancelled and stop the turn's processes. A reply in flight is stopped with
+        ``session/cancel`` and its session kept for the next round (see :meth:`_interrupt_turn`);
+        everything else is killed.
 
         Verified against Hermes main (agent/client_lifecycle.py): the only caller of a
         provider client's ``cancel()`` is the cross-thread abort path, which poisons the
@@ -2632,17 +3184,23 @@ class AgyACPClient(ACPClient):
         with self._active_process_lock:
             self._cancelled = True
             procs = tuple(self._active_processes)
+            answering = list(self._answering)
             parked = list(self._parked.values())
             self._parked.clear()
             for channel in parked:
                 self._stop_idle_timer(channel)
-        for channel in parked:
-            logger.info("%s closing the parked agy session (client cancelled).", self.label)
-            self._close_channel(channel, graceful=False)
-        parked_procs = {id(channel.proc) for channel in parked}
+        spared = {id(turn.proc) for turn in answering if self._interrupt_turn(turn)}
+        spared.update(id(channel.proc) for channel in parked)
         for proc in procs:
-            if id(proc) not in parked_procs:
+            if id(proc) in spared:
+                continue
+            if _signing_in(proc):  # do not hold up the interrupt while agy finishes that
+                threading.Thread(target=self._terminate_process, args=(proc,), daemon=True).start()
+            else:
                 self._terminate_process(proc)
+        for channel in parked:  # last: each may take a moment to stop
+            logger.info("%s closing the parked agy session (client cancelled).", self.label)
+            self._close_channel(channel, graceful=False, keep_record=True)
 
     def close(self) -> None:
         for channel in self._detach_all_parked():
@@ -2655,10 +3213,43 @@ class AgyACPClient(ACPClient):
         with self._active_process_lock:
             self._cancelled = False
 
+    def _runs_isolated(self) -> bool:
+        """Whether the managed agent and its empty MCP configuration apply (see ``_managed_acp_args``):
+        only then can no other server pass for ours."""
+        args = self._acp_args
+        return bool(isolation_enabled() and args and args[0] == "acp" and not _has_flag(args, "--gemini-dir", "--gemini_dir"))
+
+    def _offers_mcp_tools(self, turn: _Turn) -> bool:
+        if not turn.tools or not mcp_tools_enabled() or self._mcp_refused or not self._runs_isolated():
+            return False
+        if _tools_fit_mcp(turn.tool_schemas):
+            return True
+        logger.info("%s Hermes' %d tools exceed what agy takes over MCP; they stay on the text bridge.",
+                    self.label, len(turn.tool_schemas))
+        return False
+
+    def _stop_after_calls(self, turn: _Turn, session_id: str) -> None:
+        """The model's batch of tool calls is queued: end the turn before it reacts to the queued notes."""
+        with self._active_process_lock:
+            proc = turn.proc if turn.answering and not turn.interrupted else None
+        if proc is not None:
+            with contextlib.suppress(OSError, ValueError):
+                _send_cancel(proc, session_id)
+
     def _enter_session(
         self, stack: contextlib.ExitStack, timeout_seconds: float, *,
         allow_file_requests: bool = False, turn: _Turn | None = None,
     ) -> tuple[dict[str, Any], Any]:
+        if turn is not None and self._offers_mcp_tools(turn):
+            server = turn.tool_server = stack.enter_context(ToolServer(turn.tool_schemas))
+            try:
+                return self._enter_with_flag_retry(
+                    stack, timeout_seconds, turn=turn,
+                    make_context=lambda remaining: self._own_session(
+                        "", remaining, server, park=math.isinf(timeout_seconds)))
+            except _McpUnavailable as exc:
+                logger.warning("%s Hermes' tools stay on the text bridge: %s", self.label, exc)
+                self._mcp_refused, turn.tool_server = True, None
         return self._enter_with_flag_retry(
             stack, timeout_seconds, turn=turn,
             make_context=lambda remaining: self._session(
@@ -2744,6 +3335,8 @@ class AgyACPClient(ACPClient):
         reusing = bool(turn.channel and turn.channel.count)
         session_started = time.perf_counter()
         eligible = bool(turn.scope and reuse_enabled())
+        if not reuse_enabled():
+            self._sweep_parked_records()  # nothing parks any more, which is when old ones are swept
         continuing = reusing or eligible
         timer = self._round_timer(turn, timeout_seconds) if continuing else None
         timeout_text = f"Timed out waiting for {self.label} response within {timeout_seconds:.3f} seconds."
@@ -2775,8 +3368,8 @@ class AgyACPClient(ACPClient):
                         stack.close()
                         raise RuntimeError("Antigravity ACP process was not tracked.")
                     turn.channel = _Continuation(
-                        stack, session, request, turn.proc,
-                        session_id=session_id, app_data_dir=turn.managed_app_data_dir)
+                        stack, session, request, turn.proc, session_id=session_id,
+                        app_data_dir=turn.managed_app_data_dir, tool_server=turn.tool_server)
                 else:
                     one_shot_stack = stack
 
@@ -2870,7 +3463,9 @@ class AgyACPClient(ACPClient):
                 # Reuse requires the same tool set (it is in the digest); the full tool/clarify rules
                 # are already in turn 1, so each round repeats only a compact form of the call
                 # format next to the new turn nonce.
-                if turn.tools:
+                if turn.tools and turn.tool_server is not None:
+                    header = f"{lead} {_reused_mcp_rules()}"
+                elif turn.tools:
                     header = (
                         f'{lead} {_reused_tool_rules()} Use this new turn nonce: '
                         f'every tool call in this reply must include "{_NONCE_KEY}": "{turn.nonce}" '
@@ -2891,12 +3486,17 @@ class AgyACPClient(ACPClient):
                     "arguments must be a JSON string.\n[",
                     "Inside <tool_call> tags, arguments must be a JSON object. "
                     "Without those tags, keep arguments as a JSON string.\n[", 1)
-                if not turn.tools:
+                if turn.tool_server is not None:
+                    header = _mcp_header(turn.boundary.get("tool_choice"))
+                elif not turn.tools:
                     header = header.replace("Use ACP capabilities to complete tasks.", "Do not use native Antigravity tools.", 1)
                 if turn.isolated_workspace:
                     header += f"\n\nHermes working directory: {self._hermes_cwd}"
                 header += "\n\n" + _HERMES_FORMAT_OVERRIDE
-                header = _with_tool_guidance(header, turn.tools, turn.nonce)
+                if turn.tool_server is not None:
+                    header = _with_tool_guidance(header, turn.tools, rule=_MCP_TOOLS_RULE)
+                else:
+                    header = _with_tool_guidance(header, turn.tools, turn.nonce)
                 prompt_text = header + separator + transcript
             limit = max_prompt_bytes()
             prompt_bytes = _utf8_len(prompt_text)
@@ -2957,12 +3557,12 @@ class AgyACPClient(ACPClient):
                     raise RuntimeError(
                         f"{self.label} could not restore thought_level {thought_level!r} after the ACK parts, so "
                         f"the request was stopped rather than answered at {_ACK_THOUGHT_LEVEL!r}: {exc}") from exc
-            # Hermes counts the ACK parts' uncached input tokens (see _merge_part_usage); the log
-            # keeps their whole prompt size, cached part included, so a full resend's cost is visible.
+            # The final part's prompt already holds the ACK parts (see _merge_part_usage), so what they
+            # cost shows only here.
             ack_usages = [usage for usage in usages if isinstance(usage, dict)]
             if ack_usages:
-                logger.info("%s %d ACK prompt(s) used %d prompt tokens; their %d uncached input tokens "
-                            "are added to Hermes' usage", self.label, len(ack_usages),
+                logger.info("%s %d ACK prompt(s) used %d prompt tokens, %d of them uncached; Hermes sees only "
+                            "the final part's prompt", self.label, len(ack_usages),
                             sum(_prompt_tokens(usage) for usage in ack_usages),
                             sum(_token_count(usage.get("inputTokens")) or 0 for usage in ack_usages))
             if timing_enabled() and usages:
@@ -2976,8 +3576,20 @@ class AgyACPClient(ACPClient):
             reasoning_parts: list[str] = live_reasoning if live_reasoning is not None else []
             prompt_started = time.perf_counter()
             prompt_blocks: list[dict[str, Any]] = [{"type": "text", "text": final}, *turn.images]
-            result = request("session/prompt", {"sessionId": session_id, "prompt": prompt_blocks},
-                             text_parts=text_parts, reasoning_parts=reasoning_parts)
+            turn.usage_updates.clear()
+            self._begin_answer(turn)
+            if turn.tool_server is not None:
+                turn.tool_server.begin(lambda: self._stop_after_calls(turn, session_id))
+            try:
+                result = request("session/prompt", {"sessionId": session_id, "prompt": prompt_blocks},
+                                 text_parts=text_parts, reasoning_parts=reasoning_parts)
+            finally:
+                self._end_answer(turn)
+                if turn.tool_server is not None:
+                    turn.mcp_calls = turn.tool_server.end()
+            if turn.interrupted:
+                self._hand_over(turn)
+                raise RuntimeError("Antigravity ACP request was cancelled.")
             if timing_enabled():
                 logger.info("%s timing final_prompt=%.3fs", self.label, time.perf_counter() - prompt_started)
             if live_text is not None:
@@ -2988,8 +3600,11 @@ class AgyACPClient(ACPClient):
             if live_reasoning is not None:
                 live_reasoning.flush_pending()
             turn.result = dict(result) if isinstance(result, dict) else {}
+            if turn.mcp_calls and turn.result.get("stopReason") == "cancelled":
+                turn.result["stopReason"] = "end_turn"  # our own cut, right after the calls
+            turn.result["usage"] = _context_usage(turn.result.get("usage"), turn.usage_updates)
             if usages:
-                turn.result["usage"] = _merge_part_usage([*usages, turn.result.get("usage")], sum_input=True)
+                turn.result["usage"] = _merge_part_usage([*usages, turn.result["usage"]])
             if turn.timed_out and not self._cancelled:
                 raise TimeoutError(timeout_text)
             success = True
@@ -3020,6 +3635,8 @@ class AgyACPClient(ACPClient):
                         _discard_conversation(turn.managed_app_data_dir, session_id)
             elif not success:
                 self._close_turn_channel(turn, graceful=False)
+            if turn.interrupted:
+                _finish_hand_over(turn.scope)
 
     def _create_chat_completion(self, *, stream: bool = False, **kwargs: Any) -> Any:
         source_messages = kwargs.get("messages")
@@ -3031,7 +3648,8 @@ class AgyACPClient(ACPClient):
         turn = _Turn(effort=normalize_effort(kwargs.pop("reasoning_effort", None)),
                      tools=offered, nonce=secrets.token_hex(4) if offered else "",
                      scope=scope if isinstance(scope, str) and scope.strip() else "",
-                     source_messages=source_messages)
+                     source_messages=source_messages,
+                     tool_schemas=[tool for tool in kwargs.get("tools") or [] if _tool_names([tool], None) & offered])
         return self._stream(turn, kwargs) if stream else self._complete(turn, kwargs)
 
     @staticmethod
@@ -3069,6 +3687,9 @@ class AgyACPClient(ACPClient):
         digest_model = kwargs.get("model")
         digest_tools = kwargs.get("tools")
         digest_choice = kwargs.get("tool_choice")
+        turn.boundary = {"messages": full_messages, "model": digest_model, "tools": digest_tools,
+                         "tool_choice": digest_choice}
+        _wait_hand_over(turn.scope)
         # Only this scope's parked session is consulted. A scopeless request (titles, summaries)
         # runs one-shot and never closes or evicts another conversation's parked session.
         saved = self._take_parked(turn.scope)
@@ -3084,8 +3705,8 @@ class AgyACPClient(ACPClient):
                 self._close_channel(saved)
                 saved = None
         if saved is None and turn.scope and reuse_enabled():
-            # No live session in this process: a previous process may have parked one for
-            # this conversation (record + session/load). Any failure inside is a miss.
+            # No live session in this client: another one, or this one before an idle expiry, may have
+            # left one on disk for this conversation. Any failure inside is a miss.
             adopted = self._adopt_parked(turn, full_messages, kwargs)
             if adopted is not None:
                 saved, tail = adopted
@@ -3096,6 +3717,7 @@ class AgyACPClient(ACPClient):
                     turn.channel = saved
                     turn.proc = saved.proc
                     turn.managed_app_data_dir = saved.app_data_dir
+                    turn.tool_server = saved.tool_server
             if stopped:
                 self._close_channel(saved)
                 raise RuntimeError("Antigravity ACP request was cancelled.")
@@ -3104,7 +3726,8 @@ class AgyACPClient(ACPClient):
             if turn.scope and reuse_enabled() and any(isinstance(item, dict) and item.get("role") == "assistant"
                                                       for item in full_messages):
                 others = len(self._parked)
-                miss = ("no parked session" if not others else
+                miss = (f"the parked session on disk was not used: {turn.adopt_miss}" if turn.adopt_miss
+                        else "no parked session" if not others else
                         f"no parked session for this conversation; {others} other conversation(s) parked")
                 logger.info("%s reuse miss (%s); sending the full transcript (%d messages) "
                             "to a fresh session.", self.label, miss, len(full_messages))
@@ -3147,7 +3770,7 @@ class AgyACPClient(ACPClient):
                 except Exception:
                     self._close_turn_channel(turn)
                     with self._active_process_lock:
-                        halted = self._cancelled or (turn.stopped and not turn.timed_out)
+                        halted = self._cancelled or turn.interrupted or (turn.stopped and not turn.timed_out)
                     if fallback is None or halted:  # a cancel or stop still surfaces as an error
                         raise
                     logger.warning("%s in-session retry failed; returning the empty reply instead.",
@@ -3164,16 +3787,21 @@ class AgyACPClient(ACPClient):
                 break
             try:
                 if first_usage is not None:
-                    # Both attempts were sent and paid for: their uncached input is summed (the first
-                    # attempt's usage already holds any ACK parts' input), while cached counts come
-                    # from the retry so the shared context is not counted twice.
-                    turn.result["usage"] = _merge_part_usage([first_usage, turn.result.get("usage")],
-                                                             sum_input=True)
+                    # The retry's prompt already holds the first attempt's; only their output adds up.
+                    turn.result["usage"] = _merge_part_usage([first_usage, turn.result.get("usage")])
                 completion.usage = _usage(turn.result.get("usage"))
                 choice = completion.choices[0]
                 message = choice.message
                 raw_text, raw_env_stripped, raw_env_cut = _strip_leaked_envelopes(turn.raw_text)
-                calls, cleaned_content, malformed_count, extra_stripped = _extract_and_clean_tool_calls(raw_text)
+                shapes: list[str] = []
+                calls, cleaned_content, malformed_count, extra_stripped = _extract_and_clean_tool_calls(raw_text, shapes)
+                if turn.tool_server is not None:
+                    # Here a call is one the model made on the MCP server. Call markup in the text is
+                    # none, whatever it says: it is hidden as usual and never runs.
+                    if calls or malformed_count:
+                        logger.warning("%s ignored %d <tool_call> block(s) in the text of a session whose tools "
+                                       "travel over MCP.", self.label, len(calls) + malformed_count)
+                    calls, malformed_count, extra_stripped, turn.dropped_pending = [], 0, False, False
                 cleaned_content, cleaned_env_stripped, cleaned_env_cut = _strip_leaked_envelopes(cleaned_content)
                 envelope_stripped = turn.stripped_envelope or raw_env_stripped or cleaned_env_stripped
                 if envelope_stripped:
@@ -3183,12 +3811,16 @@ class AgyACPClient(ACPClient):
                     # never closed may have swallowed reply text, so that session is not reused.
                     session_envelope_cut = True
                 if malformed_count:
-                    logger.warning("%s dropped %d malformed tool call block(s).", self.label, malformed_count)
+                    logger.warning("%s dropped %d malformed tool call block(s)%s.", self.label, malformed_count,
+                                   f": {'; '.join(shapes[:3])}" if shapes else "")
                 unfinished_stripped = turn.dropped_pending or extra_stripped
                 if unfinished_stripped:
                     logger.warning("%s stripped unfinished tool call markup from reply content.", self.label)
                 message.content = cleaned_content or None
-                valid: list[Any] = []
+                valid: list[Any] = [
+                    _build_tool_call(call_id=f"acp_call_{number}", name=name,
+                                     arguments=json.dumps(arguments, ensure_ascii=False))
+                    for number, (name, arguments) in enumerate(turn.mcp_calls, 1)]
                 rejections: dict[str, int] = {}
                 stale = turn.channel.nonces if turn.channel is not None else frozenset()
                 # Without a nonce (no tools offered) nothing the reply wrote is authenticated.
@@ -3307,9 +3939,7 @@ class AgyACPClient(ACPClient):
                         expected, scope=turn.scope, model=digest_model,
                         effort=turn.effort, tools=digest_tools, tool_choice=digest_choice,
                         detail=detail,
-                        known_hashes=(turn.prefix_hashes
-                                      if turn.prefix_count and len(turn.prefix_hashes) == turn.prefix_count
-                                      and turn.prefix_count <= len(expected) else ()))
+                        known_hashes=self._known_hashes(turn, expected))
                     channel.count = len(expected)
                     channel.digest = digest
                     channel.call_ids = tuple(ids) if can_park_tools else ()
@@ -3376,7 +4006,9 @@ class AgyACPClient(ACPClient):
                 yield self._stream_chunk(kwargs, field, text)
         finally:
             parked = bool(finished and turn.reusable and self._park_channel(turn))
-            if not finished and turn.scope and reuse_enabled():
+            if not finished and self._interrupt_turn(turn):
+                worker.join(timeout=_CANCEL_GRACE_SECONDS + 3.0)  # _run_prompt hands the session over
+            elif not finished and turn.scope and reuse_enabled():
                 logger.info("%s not parking the agy session (the stream stopped before Hermes took the whole "
                             "reply: an interrupt or an error); the next round starts a fresh session.", self.label)
             with self._active_process_lock:

@@ -464,8 +464,32 @@ def _raw_decode_lenient_escapes(decoder: json.JSONDecoder, text: str, start: int
     return obj, start + repaired_end - sum(1 for index in inserts if index < repaired_end)
 
 
-def _scan_xml_tool_calls(text: str) -> tuple[list[Any], list[tuple[int, int]], int, list[tuple[int, int]]]:
-    """Extract XML tool-call blocks using JSON raw_decode so embedded closing tags stay intact."""
+_CLOSING_TAG = r"</[A-Za-z_][\w:.-]{0,40}>"
+# What may stand where ``</tool_call>`` belongs once the call's JSON is complete: a stray brace or two,
+# then another format's closing tag (Claude ends blocks with its own ``</invoke>``), the next call or
+# the end of the reply. The nonce still decides whether the call runs.
+_WRONG_CLOSE = re.compile(
+    r"[\s}\]]{0,64}(?:" + _CLOSING_TAG + r"(?:\s{0,16}" + _CLOSING_TAG + r"){0,4}|(?=" + _XML_OPEN + r")|\Z)")
+
+
+def _malformed_shape(block: str, error: str) -> str:
+    """*block* described for a log line without its contents: its size, what failed and how it ends,
+    every word cut to ``x`` except closing tag names (a wrong one is the usual cause)."""
+    words = re.compile(_CLOSING_TAG + r"|[^\s{}\[\]\",:<>/\\]+")
+    tail = words.sub(lambda match: match.group() if match.group().startswith("</") else "x", block[-60:])
+    return f"{len(block)} chars, {error}, ends {' '.join(tail.split())!r}"
+
+
+def _scan_xml_tool_calls(
+    text: str, shapes: list[str] | None = None,
+) -> tuple[list[Any], list[tuple[int, int]], int, list[tuple[int, int]]]:
+    """Extract XML tool-call blocks using JSON raw_decode so embedded closing tags stay intact.
+
+    *shapes* collects a redacted description of each malformed block (see :func:`_malformed_shape`)."""
+    def note(start: int, end: int, error: str) -> None:
+        if shapes is not None:
+            shapes.append(_malformed_shape(text[start:end], error))
+
     decoder = json.JSONDecoder()
     extracted: list[Any] = []
     spans: list[tuple[int, int]] = []
@@ -479,7 +503,7 @@ def _scan_xml_tool_calls(text: str) -> tuple[list[Any], list[tuple[int, int]], i
         json_start = _skip_spaces(text, pos + len(_XML_OPEN))
         try:
             obj, json_end = decoder.raw_decode(text, json_start)
-        except (ValueError, RecursionError):
+        except (ValueError, RecursionError) as exc:
             next_open = text.find(_XML_OPEN, json_start)
             lenient = _raw_decode_lenient_escapes(decoder, text, json_start,
                                                   next_open if next_open >= 0 else len(text))
@@ -488,6 +512,8 @@ def _scan_xml_tool_calls(text: str) -> tuple[list[Any], list[tuple[int, int]], i
             else:
                 malformed += 1
                 end = _bounded_broken_xml_end(text, json_start)
+                note(pos, end, f"JSON error {exc.msg!r} at {exc.pos - pos}"
+                     if isinstance(exc, json.JSONDecodeError) else "JSON nested too deep")
                 spans.append((pos, end))
                 cursor = end
                 if end >= len(text):
@@ -498,8 +524,16 @@ def _scan_xml_tool_calls(text: str) -> tuple[list[Any], list[tuple[int, int]], i
             continue
         close_pos = _skip_spaces(text, json_end)
         if not text.startswith(_XML_CLOSE, close_pos):
+            wrong_close = _WRONG_CLOSE.match(text, json_end)
+            call = _tool_call_from_obj(obj, len(extracted) + 1) if wrong_close is not None else None
+            if wrong_close is not None and call is not None:
+                extracted.append(call)
+                spans.append((pos, wrong_close.end()))
+                cursor = wrong_close.end()
+                continue
             malformed += 1
             end = _bounded_broken_xml_end(text, close_pos)
+            note(pos, end, f"no closing tag after the JSON, which ends at {json_end - pos}")
             spans.append((pos, end))
             cursor = end
             if end >= len(text):
@@ -512,6 +546,7 @@ def _scan_xml_tool_calls(text: str) -> tuple[list[Any], list[tuple[int, int]], i
             spans.append((pos, block_end))
         elif not obj or any(key in obj for key in ("id", "type", "function", "name", "arguments")):
             malformed += 1
+            note(pos, block_end, "not a function call object")
             spans.append((pos, block_end))
         else:
             ignored.append((pos, block_end))
@@ -610,11 +645,13 @@ def _trailing_unfinished_start(text: str, start_from: int = 0) -> int:
     return trim
 
 
-def _extract_and_clean_tool_calls(text: str) -> tuple[list[Any], str, int, bool]:
-    """Single-pass XML/bare extraction and unfinished-markup strip without splicing across removed spans."""
+def _extract_and_clean_tool_calls(text: str, shapes: list[str] | None = None) -> tuple[list[Any], str, int, bool]:
+    """Single-pass XML/bare extraction and unfinished-markup strip without splicing across removed spans.
+
+    *shapes*: see :func:`_scan_xml_tool_calls`."""
     if not isinstance(text, str) or not text.strip():
         return [], "", 0, False
-    extracted, xml_spans, xml_malformed, xml_ignored = _scan_xml_tool_calls(text)
+    extracted, xml_spans, xml_malformed, xml_ignored = _scan_xml_tool_calls(text, shapes)
     bare_calls, bare_spans, bare_malformed = _scan_bare_tool_calls(
         text, skip_spans=[*xml_spans, *xml_ignored],
     )
