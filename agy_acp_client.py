@@ -86,11 +86,13 @@ from ._agy_envelope import (
     _ENVELOPE_OPEN_USER,
     _LiveParts,
     _MAX_ENVELOPE_CHARS,
+    _ReplyParts,
     _SELF_TALK,
     _envelope_at,
     _envelope_run,
     _fence_count,
     _is_unclosed_envelope_at_eof,
+    _made_up_round_start,
     _strip_leaked_envelope,
     _strip_leaked_envelopes,
 )
@@ -407,6 +409,8 @@ class _Turn:
     dropped_pending: bool = False
     stripped_envelope: bool = False
     envelope_cut: bool = False
+    # agy began to write the next round itself, so its session holds text Hermes never saw: not kept.
+    made_up_round: bool = False
     retry_notice: str = ""
     # Hermes' own messages, before projection: a fresh session's replay is re-projected from them
     # with each call's arguments (the digest keeps hashing the short projection).
@@ -3480,7 +3484,8 @@ class AgyACPClient(ACPClient):
         if turn.nonce:
             channel.nonces = channel.nonces | {turn.nonce}
         # This round took the conversation's record when it began: one there now is a newer round's.
-        kept = not _parked_record_path(turn.scope).exists() and self._write_parked_record(channel)
+        kept = (not turn.made_up_round and not _parked_record_path(turn.scope).exists()
+                and self._write_parked_record(channel))
         logger.info("%s reply interrupted; %s.", self.label,
                     "the next round resumes its agy session" if kept else "its agy session is not kept")
         self._close_channel(channel, keep_record=kept)
@@ -3550,7 +3555,8 @@ class AgyACPClient(ACPClient):
         return False
 
     def _stop_after_calls(self, turn: _Turn, session_id: str) -> None:
-        """The model's batch of tool calls is queued: end the turn before it reacts to the queued notes."""
+        """The model has made its tool calls: end the turn before it reacts to the queued notes (MCP) or
+        makes up their results (text)."""
         with self._active_process_lock:
             proc = turn.proc if turn.answering and not turn.interrupted else None
         if proc is not None:
@@ -4055,9 +4061,18 @@ class AgyACPClient(ACPClient):
             final = parts[-1] if len(parts) == 1 else _part_header(len(parts), len(parts)) + parts[-1]
             if self._turn_stopped(turn):
                 raise RuntimeError("Antigravity ACP request was cancelled.")
-            live_text = _LiveParts(turn.events.put, "content", turn.streamed_content) if turn.events is not None else None
+
+            def stop_reply() -> None:
+                turn.made_up_round = True
+                self._stop_after_calls(turn, session_id)
+
+            # Over MCP a call written as text is none, so nothing after it needs a cut.
+            nonces = ((turn.nonce, *(turn.channel.nonces if turn.channel is not None else ()))
+                      if turn.nonce and turn.tool_server is None else ())
+            live_text = (_LiveParts(turn.events.put, "content", turn.streamed_content, nonces, stop_reply)
+                         if turn.events is not None else None)
             live_reasoning = _LiveParts(turn.events.put, "reasoning_content") if turn.events is not None else None
-            text_parts: list[str] = live_text if live_text is not None else []
+            text_parts = live_text if live_text is not None else _ReplyParts(nonces, stop_reply)
             reasoning_parts: list[str] = live_reasoning if live_reasoning is not None else []
             prompt_started = time.perf_counter()
             prompt_caps = (turn.agent_capabilities.get("promptCapabilities") or {}) if isinstance(turn.agent_capabilities, dict) else {}
@@ -4098,7 +4113,7 @@ class AgyACPClient(ACPClient):
             if live_reasoning is not None:
                 live_reasoning.flush_pending()
             turn.result = dict(result) if isinstance(result, dict) else {}
-            if turn.mcp_calls and turn.result.get("stopReason") == "cancelled":
+            if (turn.mcp_calls or text_parts.cut >= 0) and turn.result.get("stopReason") == "cancelled":
                 turn.result["stopReason"] = "end_turn"  # our own cut, right after the calls
             turn.result["usage"] = _context_usage(turn.result.get("usage"), turn.usage_updates)
             if usages:
@@ -4107,6 +4122,10 @@ class AgyACPClient(ACPClient):
                 raise TimeoutError(timeout_text)
             success = True
             raw_text = "".join(text_parts)
+            if text_parts.cut >= 0:
+                logger.warning("%s agy wrote the next round itself after its tool calls, made-up results "
+                               "included; dropped those %d chars.", self.label, len(raw_text) - text_parts.cut)
+                raw_text = raw_text[:text_parts.cut]
             turn.raw_text = raw_text
             return ("" if turn.owned_parse else raw_text), _strip_unfinished_tool_markup("".join(reasoning_parts))
         except Exception as exc:
@@ -4393,7 +4412,7 @@ class AgyACPClient(ACPClient):
                                else timeout_budget - (time.monotonic() - extract_started))
                 if (discarded and not silent and not valid and not visible_content and first_usage is None
                         and raw_finish == "stop" and (budget_left is None or budget_left > 1.0)
-                        and self._can_continue(turn)):
+                        and not turn.made_up_round and self._can_continue(turn)):
                     # Hermes would see an empty reply, nudge, and resend the whole transcript twice
                     # (once with its request-only hint, once without). Ask once in this session,
                     # within what is left of the caller's timeout.
@@ -4452,6 +4471,8 @@ class AgyACPClient(ACPClient):
                     blocked = "the round timed out"
                 elif raw_finish != "stop":
                     blocked = f"the reply ended with finish reason {raw_finish!r}"
+                elif turn.made_up_round:
+                    blocked = "agy holds a made-up round Hermes never saw"
                 elif silent:
                     blocked = "dropped tool markup carries no nonce of this session, so agy would hold a call Hermes never saw"
                 elif session_envelope_cut:

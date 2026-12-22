@@ -287,6 +287,98 @@ class PureHelpers(unittest.TestCase):
         parts.flush_pending()
         return "".join(text for field, text in events if field == "content"), parts
 
+    @staticmethod
+    def _read_call(number, nonce="aaaa1111"):
+        mark = f',"_agy_nonce":"{nonce}"' if nonce else ""
+        return ('<tool_call>{"id":"r_%d","type":"function","function":{"name":"read_file","arguments":'
+                '{"path":"/a"%s}}}</tool_call>' % (number, mark))
+
+    @staticmethod
+    def _made_up_round(chunks, *, live=True):
+        """The parts of *reply* received in *chunks*, and how much of it they held at each stop."""
+        stops = []
+        args = (("aaaa1111", "0000aaaa"), lambda: stops.append(len("".join(parts))))
+        parts = m._LiveParts(lambda event: None, "content", None, *args) if live else m._ReplyParts(*args)
+        for chunk in chunks:
+            parts.append(chunk)
+        return parts, stops
+
+    _MADE_UP_RESULT = "Tool:\nResult of Hermes tool read_file (call id r_1):\n" + "MADE_UP\n" * 400
+
+    def _made_up_prompt(self):
+        return ("<USER_REQUEST>\nContinue the same Hermes request using only these new tool results. "
+                f"{m._reused_tool_rules()} Use this new turn nonce.\n\nConversation transcript:\n\n")
+
+    def test_reply_that_writes_the_next_round_itself_is_cut_after_its_last_call(self):
+        call, result, prompt = self._read_call, self._MADE_UP_RESULT, self._made_up_prompt()
+        calls = call(1) + "\n" + call(2)
+        broken = '<tool_call>{"id":"r_1", "_agy_nonce":"aaaa1111", oops}</tool_call>'
+        wrong_close = call(1).replace("</tool_call>", "</invoke>")
+        bare = json.dumps({"id": "b_1", "type": "function", "function": {
+            "name": "read_file", "arguments": json.dumps({"_agy_nonce": "aaaa1111"})}}, separators=(",", ":"))
+        for label, real, run_on in (
+            ("echoed prompt", calls, "\n" + prompt + result + "</USER_REQUEST>\n" + call(3, "bbbb2222") + "\nMADE_UP"),
+            ("junk before the prompt", calls, "\n<user_request_placeholder>\n</user_request_placeholder>\n" + prompt),
+            ("role line before the prompt", calls, "\nuser\n" + prompt + result),
+            ("bare tool result", calls, "\n\n" + result + call(3, "bbbb2222")),
+            ("same line, prompt", calls, prompt + result),
+            ("same line, tool result", calls, " " + result),
+            ("after a wrong closing tag", wrong_close, prompt + result),
+            ("after an untagged call", bare, prompt + result),
+            ("after a malformed call", broken, "\n" + result + call(3)),
+            ("same line, after a malformed call", broken, prompt + result),
+            ("a call without the nonce comes last", call(1) + call(2, ""), "\n" + prompt),
+            ("a fence around the call never closed", "```xml\n" + call(1), "\n" + prompt + result + "```\n"),
+            ("a call of an earlier nonce", call(1, "0000aaaa"), "\n" + prompt),
+            ("fences closed, one of them in arguments",
+             "```\n" + call(1) + "\n```\n" + call(2).replace("/a", "```"), "\n" + prompt),
+        ):
+            reply = real + run_on
+            marker = min(reply.index(mark, len(real)) for mark in ("Continue the same", "Result of Hermes")
+                         if mark in run_on)
+            for size in (len(reply), 7, 1):
+                chunks = [reply[i:i + size] for i in range(0, len(reply), size)]
+                for live in (True, False):
+                    with self.subTest(label=label, size=size, live=live):
+                        parts, stops = self._made_up_round(chunks, live=live)
+                        # Live, what precedes the first call has gone out already.
+                        self.assertEqual("".join(parts)[:parts.cut], re.sub(r"\A```\w*\n", "", real) if live else real)
+                        self.assertEqual(len(stops), 1)  # once, as soon as the made-up round begins
+                        if size < len(reply):
+                            self.assertLess(stops[0] - marker, 40)
+
+    def test_text_that_only_shows_a_round_is_not_cut(self):
+        call, result, prompt = self._read_call, self._MADE_UP_RESULT, self._made_up_prompt()
+        write = ('<tool_call>{"id":"w","type":"function","function":{"name":"write_file","arguments":'
+                 '{"_agy_nonce":"aaaa1111","content":%s}}}</tool_call>')
+        for label, reply in (
+            ("leaked envelope, the real call follows", "user\n" + prompt + call(1)),
+            ("calls only", call(1) + "\n" + call(2)),
+            ("prose after the calls", call(1) + "\nI will read it, then continue the same Hermes request."),
+            ("inline quote", call(1) + "\nIt says `<USER_REQUEST>` and `Result of Hermes tool x`."),
+            ("mid-line quote", call(1) + "\nIt says Tool:\nand Result of Hermes tool x"),
+            ("fenced example", "Format:\n```\n" + call(1, "") + "\n" + result + "```\nREST"),
+            ("example without a fence", "Format:\n" + call(1, "") + "\n" + result + "REST"),
+            ("fenced quote after a real call", call(1) + "\nThe log:\n```\n" + result + "```\n" + call(2)),
+            ("fenced quote after a fenced call", "```\n" + call(1) + "\n```\nThe log:\n```\n" + result + "```\n"),
+            ("escaped in arguments", call(1) + write % json.dumps("\n" + prompt + result)),
+            ("raw in arguments being written", call(1) + (write % ('"\n' + prompt))[:-60]),
+        ):
+            for size in (len(reply), 7, 1):
+                chunks = [reply[i:i + size] for i in range(0, len(reply), size)]
+                for live in (True, False):
+                    with self.subTest(label=label, size=size, live=live):
+                        parts, stops = self._made_up_round(chunks, live=live)
+                        self.assertEqual((parts.cut, stops), (-1, []))
+        # No nonce of ours, no real call: a round without tools, or one whose tools travel over MCP.
+        self.assertEqual(m._made_up_round_start(call(1) + "\n" + prompt, ()), -1)
+
+    def test_made_up_round_check_stays_cheap_when_shown_rounds_repeat(self):
+        reply = self._read_call(1) + "\n```\n" + "Tool:\nResult of Hermes tool x (call id y):\nok\n" * 1000
+        started = time.perf_counter()
+        self.assertEqual(self._made_up_round([reply[i:i + 20] for i in range(0, len(reply), 20)])[1], [])
+        self.assertLess(time.perf_counter() - started, 5.0)
+
     def test_mid_reply_leaked_envelope_is_stripped_and_a_closed_one_is_not_a_cut(self):
         metadata = ("</USER_REQUEST>\n<ADDITIONAL_METADATA>\n"
                     "The current local time is: 2026-12-18T15:05:45-06:00.\n</ADDITIONAL_METADATA>\n")
@@ -1080,6 +1172,65 @@ class AgainstFakeAgent(unittest.TestCase):
                     self.assertNotIn("ADDITIONAL_METADATA", content)
                     self.assertNotIn("local time", content)
                     self.assertEqual(scope in self.client._parked, parks)
+
+    def test_made_up_next_round_is_stopped_and_never_reaches_hermes(self):
+        # RUN_ON waits for session/cancel once the made-up round begins; IGNORE_CANCEL writes it all.
+        for trigger in ("RUN_ON", "RUN_ON IGNORE_CANCEL", "RUN_ON SAME_LINE"):
+            for stream in (True, False):
+                scope = f"run-on-{trigger}-{stream}"
+                with self.subTest(trigger=trigger, stream=stream):
+                    with self.assertLogs(m.logger, level="INFO") as captured:
+                        reply = self.client.chat.completions.create(
+                            model="gemini-4-neon", messages=[{"role": "user", "content": trigger}],
+                            tools=self._tools(), stream=stream, timeout=10, agy_session_scope=scope)
+                        if stream:
+                            reply = list(reply)
+                    if stream:
+                        chunks = [c.choices[0] for c in reply if c.choices]
+                        content = "".join((c.delta.content or "") for c in chunks)
+                        final = next(c for c in chunks if c.finish_reason)
+                        finish, calls = final.finish_reason, final.delta.tool_calls
+                    else:
+                        message = reply.choices[0].message
+                        content, finish, calls = message.content or "", reply.choices[0].finish_reason, message.tool_calls
+                    self.assertEqual(content, "")
+                    self.assertEqual(finish, "tool_calls")
+                    self.assertEqual([call.id for call in calls], ["run_1"])
+                    # agy's session holds the made-up round, so the next one starts fresh.
+                    self.assertNotIn(scope, self.client._parked)
+                    log_text = "\n".join(captured.output)
+                    self.assertIn("wrote the next round itself", log_text)
+                    self.assertNotIn("MADE_UP", log_text)
+                    self.assertNotIn("dropped tool call", log_text)
+
+    def test_session_with_a_made_up_round_is_not_asked_again(self):
+        # Its only call is malformed, which alone would get one retry in the same agy session.
+        log = self._prompt_log()
+        for stream in (True, False):
+            with self.subTest(stream=stream):
+                log.unlink(missing_ok=True)
+                reply = self.client.chat.completions.create(
+                    model="gemini-4-neon", messages=[{"role": "user", "content": "RUN_ON BROKEN_CALL"}],
+                    tools=self._tools(), stream=stream, timeout=10, agy_session_scope=f"no-retry-{stream}")
+                if stream:
+                    choices = [c.choices[0] for c in reply if c.choices]
+                    content, calls = "".join((c.delta.content or "") for c in choices), choices[-1].delta.tool_calls
+                else:
+                    content, calls = reply.choices[0].message.content, reply.choices[0].message.tool_calls
+                self.assertEqual((content or "", calls or []), ("", []))
+                self.assertEqual(len(self._prompts(log)), 1)
+                self.assertNotIn(f"no-retry-{stream}", self.client._parked)
+
+    def test_answer_that_shows_an_example_round_arrives_whole(self):
+        for stream in (True, False):
+            with self.subTest(stream=stream):
+                reply = self.client.chat.completions.create(
+                    model="gemini-4-neon", messages=[{"role": "user", "content": "SHOWN_ROUND"}],
+                    tools=self._tools(), stream=stream, timeout=10, agy_session_scope=f"shown-{stream}")
+                content = ("".join((c.choices[0].delta.content or "") for c in reply if c.choices) if stream
+                           else reply.choices[0].message.content)
+                self.assertIn("Result of Hermes tool skills_list", content)
+                self.assertIn("REST OF ANSWER", content)
 
     def test_model_call_id_with_the_cap_suffix_gets_no_cap_note(self):
         log = self._prompt_log()
@@ -4279,7 +4430,7 @@ class CrossProcessParking(unittest.TestCase):
 
     # ── interrupts ──
 
-    def _interrupted(self, prompt, *, stream_close):
+    def _interrupted(self, prompt, *, stream_close, ready=lambda client: client._answering):
         """Start *prompt* streaming, interrupt it as Hermes does and close the client."""
         client = self._client()
         kwargs = {"model": "gemini-4-neon", "tools": self._tools(), "timeout": 60, "agy_session_scope": "xproc"}
@@ -4298,7 +4449,7 @@ class CrossProcessParking(unittest.TestCase):
 
             worker = threading.Thread(target=consume)
             worker.start()
-            self._wait(lambda: client._answering and self.log.exists())
+            self._wait(lambda: ready(client) and self.log.exists())
             time.sleep(0.1)
             started = time.monotonic()
             client.cancel()
@@ -4308,6 +4459,11 @@ class CrossProcessParking(unittest.TestCase):
         self.assertEqual(client._active_processes, set())
         client.close()
         return messages, kwargs
+
+    def test_interrupt_while_a_made_up_round_is_being_stopped_does_not_keep_the_session(self):
+        self._interrupted("RUN_ON SLOW_CANCEL", stream_close=False,
+                          ready=lambda client: any(turn.made_up_round for turn in client._answering))
+        self.assertFalse(self._record_path().exists())
 
     def test_the_round_after_an_interrupt_continues_the_same_session(self):
         for name, prompt, stream_close, kept in (

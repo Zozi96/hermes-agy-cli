@@ -18,9 +18,13 @@ from ._agy_toolcalls import (
     _BARE_TOOL_HEAD,
     _MAX_PENDING_WS,
     _TOOL_MARK,
+    _XML_CLOSE,
     _XML_OPEN,
     _bare_tool_state,
     _first_tool_match_pos,
+    _nonce_marks,
+    _scan_bare_tool_calls,
+    _scan_xml_tool_calls,
     _skip_spaces,
     _xml_tool_state,
 )
@@ -49,6 +53,12 @@ _ENVELOPE_ECHO_PREFIXES = (
     "Your previous reply produced no tool call Hermes could run:",
 )
 _MAX_ENVELOPE_CHARS = 2048
+# How a reply that runs on past its tool calls begins the next round: this plugin's own prompt text,
+# or a tool result, which only Hermes writes.
+_MADE_UP_ROUND = re.compile(
+    _ENVELOPE_OPEN_USER + r"\s{0,16}(?:" + "|".join(map(re.escape, _ENVELOPE_ECHO_PREFIXES))
+    + r")|Tool:[ \t]{0,8}\r?\n[ \t]{0,8}Result of Hermes tool ")
+_MADE_UP_ROUND_CHARS = 128  # more than the longest match
 
 
 _ENVELOPE_LOCAL_TIME = "The current local time is:"
@@ -239,7 +249,68 @@ def _strip_leaked_envelope(text: str) -> tuple[str, bool]:
     return result, stripped
 
 
-class _LiveParts(list):
+def _made_up_round_start(text: str, nonces: tuple[str, ...], pos: int = 0, fences: int = 0) -> int:
+    """Where the model's own round ends and it starts writing the next one, or -1; looks from *pos* on.
+
+    After its tool calls a model may not stop: it writes the prompt that would follow, results for the
+    calls it just made, and more calls and an answer built on them. None of that happened, so the reply
+    ends at its last call before that point. Only a call with one of this session's *nonces* counts: with
+    none before it, the text is a leaked envelope (the real calls still follow) or an example the reply
+    shows, as is one inside a code fence. *fences*: how many the reply had before *text*.
+    """
+    for match in _MADE_UP_ROUND.finditer(text, pos):
+        head = text[:match.start()]
+        if not _nonce_marks(head, nonces):
+            continue
+        scan = _scan_xml_tool_calls
+        _, spans, _, ignored = scan(head)
+        if not spans:
+            scan = _scan_bare_tool_calls
+            _, spans, _ = scan(head, skip_spans=ignored)
+        own = [end for start, end in spans if _nonce_marks(head[start:end], nonces)]
+        if not own:
+            continue
+        start, end = spans[-1]
+        if head[max(head.rfind("\n") + 1, end):].strip():
+            continue  # neither at a line start nor right behind the call
+        if end == len(head) and not head.endswith(_XML_CLOSE) and not scan(head[start:])[0]:
+            continue  # inside a call still being written: this is its argument text
+        prose = list(zip([0, *(end for _, end in spans)], [*(start for start, _ in spans), len(head)]))
+        # Shown in a code fence, unless that fence opened before the call and simply never closed.
+        if (any(head.count("```", *gap) for gap in prose if gap[0] >= own[-1])
+                and (fences + sum(head.count("```", *gap) for gap in prose)) % 2):
+            continue
+        return end
+    return -1
+
+
+class _ReplyParts(list):
+    """Chunks of a reply. Calls *on_made_up_round* once, as soon as the model starts to write the next
+    round itself; *cut* is then where its own round ends (see :func:`_made_up_round_start`)."""
+
+    def __init__(self, nonces: tuple[str, ...] = (), on_made_up_round: Any = None):
+        super().__init__()
+        self.nonces = nonces
+        self.on_made_up_round = on_made_up_round
+        self.cut = -1
+        self._fences = 0
+        self._tail = ""  # the end of the reply that no match has used yet
+
+    def append(self, text: str) -> None:
+        super().append(text)
+        if not self.nonces or self.cut >= 0:
+            return
+        window = self._tail + text
+        used = max((match.end() for match in _MADE_UP_ROUND.finditer(window)), default=0)
+        self._tail = window[max(used, len(window) - _MADE_UP_ROUND_CHARS):]
+        if used:
+            reply = "".join(self)
+            self.cut = _made_up_round_start(reply, self.nonces, len(reply) - len(window), self._fences)
+            if self.cut >= 0:
+                self.on_made_up_round()
+
+
+class _LiveParts(_ReplyParts):
     """Emit ordinary chunks immediately; hold only confirmed tool protocol for the parser.
 
     A possible leaked prompt envelope (at the head of the reply, or at a line start outside a
@@ -247,8 +318,9 @@ class _LiveParts(list):
     it is one (see :func:`_envelope_run`).
     """
 
-    def __init__(self, emit: Any, field: str, content_record: list[str] | None = None):
-        super().__init__()
+    def __init__(self, emit: Any, field: str, content_record: list[str] | None = None,
+                 nonces: tuple[str, ...] = (), on_made_up_round: Any = None):
+        super().__init__(nonces, on_made_up_round)
         self.emit = emit
         self.field = field
         self.content_record = content_record
@@ -261,7 +333,6 @@ class _LiveParts(list):
         self._line_start = True  # the next text starts a line
         self._after_envelope = False  # the next text directly follows a stripped envelope
         self._pending_envelope = False  # ``pending`` is held as a possible envelope
-        self._fences = 0
         self._tick_run = 0
 
     def _send(self, text: str) -> None:
