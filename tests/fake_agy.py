@@ -30,6 +30,13 @@ after a permission request, and waits for the cancel; ``MCP_FOREIGN`` asks permi
 ``FAKE_AGY_LEVEL_LOG`` appends ``{"ack", "thought_level"}`` for every prompt to that file.
 ``FAKE_AGY_SIGN_IN_SECONDS`` is how long the first session request takes, like agy's own sign-in;
 ``FAKE_AGY_START_LOG`` appends ``start <pid>`` and, once that is over, ``signed-in <pid>``.
+``MISROUTED`` calls a Hermes tool twice on agy's own function channel, which rejects both, and waits for
+the cancel; a cancel between the two loses the second. ``WITH_TEXT`` and ``TEXT_NO_NONCE`` also write the first
+call as text, ``WITHOUT_NONCE`` and ``NO_ARGUMENTS`` leave those out, ``SENT_TWICE`` repeats each update,
+``NATIVE_TOO`` runs manage_task first and ``SECOND_STEP`` makes the calls again before it sees the cancel,
+opening with a thought or, with ``USAGE_FIRST``, with its usage.
+Calls Hermes must not take, retried as text without waiting: ``UNOFFERED``, ``ALREADY_RAN``, ``OTHER_ERROR``,
+``OLD_NONCE`` and ``OTHER_SESSION``.
 ``FAKE_AGY_LOAD_REPLAY=1`` replays a native ``tool_call`` update while answering ``session/load``.
 """
 
@@ -38,6 +45,7 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import time
 import urllib.request
 
@@ -581,6 +589,66 @@ for line in sys.stdin:
                 if json.loads(waiting).get("method") == "session/cancel":
                     break
             result(mid, stop="cancelled")
+            continue
+        if "MISROUTED" in text:
+            # As agy 1.6.2 reports it: the model call's usage, its failed calls in one burst, then a
+            # second model call that writes them again as text.
+            name = "not_offered" if "UNOFFERED" in text else "skills_list"
+            taken = not any(flag in text for flag in ("UNOFFERED", "ALREADY_RAN", "OTHER_ERROR", "OLD_NONCE", "OTHER_SESSION"))
+            cancelled = threading.Event()
+
+            def await_cancel():
+                for waiting in sys.stdin:
+                    if json.loads(waiting).get("method") == "session/cancel":
+                        cancelled.set()
+                        return
+
+            def native(call_id, **fields):
+                message = {"jsonrpc": "2.0", "method": "session/update", "params": {
+                    "sessionId": "other" if "OTHER_SESSION" in text else state.get("session_id", "s1"),
+                    "update": {"sessionUpdate": "tool_call", "toolCallId": call_id, "kind": "other", **fields}}}
+                for _ in range(2 if "SENT_TWICE" in text else 1):
+                    send(message)
+
+            def burst(step):
+                for number in (1, 2):
+                    if taken and number == 2 and cancelled.wait(0.05):
+                        return
+                    nonce = "0000" if "OLD_NONCE" in text else current_nonce
+                    arguments = {"n": number, **({} if "WITHOUT_NONCE" in text else {"_agy_nonce": nonce})}
+                    error = "unknown tool type in file" if "OTHER_ERROR" in text else f'unknown tool: "{name}" \u2014 check spelling'
+                    done = "ALREADY_RAN" in text
+                    native(f"{step}_{number}", name=name, title=f"Run {name}", status="completed" if done else "failed",
+                           rawOutput="done" if done else error, **({} if "NO_ARGUMENTS" in text else {"rawInput": arguments}))
+
+            if taken:
+                threading.Thread(target=await_cancel, daemon=True).start()
+            usage_update(0)
+            usage_update(1000, {"inputTokens": 993, "outputTokens": 7, "cachedReadTokens": 0})
+            if "WITH_TEXT" in text or "TEXT_NO_NONCE" in text:
+                update("agent_message_chunk", xml_call(
+                    tool_call("skills_list", {"n": 1}, "text_1", include_nonce="WITH_TEXT" in text)))
+            if "NATIVE_TOO" in text:
+                native("own_1", name="manage_task", title="Run manage_task", status="completed", rawInput={"Action": "list"})
+            burst("step1")
+            if not taken:
+                update("agent_message_chunk", xml_call(tool_call("skills_list", {}, "retried")))
+                result(mid)
+                continue
+            tokens = 993
+            if "USAGE_FIRST" in text:
+                tokens = 2036
+                usage_update(1100, {"inputTokens": tokens, "outputTokens": 14, "cachedReadTokens": 0})
+            elif "SECOND_STEP" in text:
+                update("agent_thought_chunk", "format violation")
+            if "SECOND_STEP" in text:
+                burst("step2")
+            cancelled.wait()
+            update("agent_thought_chunk", "format violation")
+            update("agent_message_chunk", "Retrying as text. ")
+            output = 14 if "USAGE_FIRST" in text else 7
+            result(mid, {"inputTokens": tokens, "outputTokens": output, "cachedReadTokens": 0,
+                         "totalTokens": tokens + output}, stop="cancelled")
             continue
         if "MCP_FOREIGN" in text:
             ask_permission("run_command", 920)

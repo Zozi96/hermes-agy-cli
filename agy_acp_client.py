@@ -186,6 +186,8 @@ _MAX_RETAIN_SECONDS = 30 * 86_400.0
 # How long an interrupted reply may take to stop after ``session/cancel`` before agy is killed
 # (it answers in about 10 ms).
 _CANCEL_GRACE_SECONDS = 2.0
+# agy reports a step's calls in one burst (milliseconds apart); this long after the last one it is over.
+_MISROUTED_QUIET_SECONDS = 0.25
 # A session of a dead Hermes process that no record names is deleted only after this long, so one
 # being resumed right now is never touched.
 _ORPHAN_GRACE_SECONDS = 600.0
@@ -417,6 +419,12 @@ class _Turn:
     source_messages: Any = None
     # Native agy tools the model ran this round (names); the next round of the session is told.
     native_tools: list[str] = field(default_factory=list)
+    # Hermes calls the model made on agy's own function channel, which rejected them, as toolCallId ->
+    # (name, arguments): they run like any other, and agy is stopped before it asks the model for them
+    # again. ``misrouted_over`` once that next step has begun: its calls would only repeat these.
+    misrouted_calls: dict[str, tuple[str, dict[str, Any]]] = field(default_factory=dict)
+    misrouted_over: bool = False
+    misrouted_timer: threading.Timer | None = None
     # ``usage_update`` notifications of the prompt in flight, one per model call (see _context_usage).
     usage_updates: list[tuple[int, dict[str, Any]]] = field(default_factory=list)
     # Per-message hashes of the parked prefix this turn's tail check already verified, and how
@@ -426,6 +434,7 @@ class _Turn:
     # The final prompt is waiting for its answer, so an interrupt can stop it with ``session/cancel``;
     # ``interrupted`` once one did. ``boundary`` is what the session then holds, as digest inputs.
     answering: bool = False
+    session_id: str = ""  # the agy session that answers
     interrupted: bool = False
     boundary: dict[str, Any] = field(default_factory=dict)
     # The session's MCP server and the calls the model queued on it this round.
@@ -1350,6 +1359,12 @@ def _with_tool_guidance(header: str, tools: frozenset[str], nonce: str = "", rul
     return header + "\n\n" + guidance
 
 
+def _plain_call(call: Any) -> tuple[str, dict[str, Any]]:
+    """The name and arguments of a call whose arguments are known to parse, without the nonce."""
+    arguments = json.loads(call.function.arguments)
+    return call.function.name, {key: value for key, value in arguments.items() if key != _NONCE_KEY}
+
+
 def _native_tools_notice(names: list[str], *, mcp: bool = False) -> str:
     """Tell the session, once, that its last round ran native agy tools Hermes never saw."""
     listed = ", ".join(sorted(set(names)))[:200]
@@ -1360,6 +1375,10 @@ def _native_tools_notice(names: list[str], *, mcp: bool = False) -> str:
             f"{instruction}]")
 
 
+_MISROUTED_NOTICE = (
+    "[agy-cli: your previous reply made Hermes calls on the native function channel, which reported them as "
+    "unknown tools. Hermes ran them anyway: do not repeat the ones with a result below, and make any other one "
+    "again. Write every call as a <tool_call> block.]")
 _INTERRUPTED_NOTICE = (
     "[agy-cli: your previous reply was interrupted before it finished, so none of its tool calls ran and "
     "Hermes kept at most the text shown below. Do not pick it up again unless the new message asks for it.]")
@@ -2663,6 +2682,8 @@ class AgyACPClient(ACPClient):
             message_id = update.get("messageId")
             if turn is not None and isinstance(message_id, str) and message_id.strip():
                 turn.last_message_id = message_id.strip()
+        elif kind == "tool_call" and turn is not None and self._take_misrouted_call(turn, params, update):
+            return True
         elif kind == "tool_call" and not self._own_mcp_tool(update.get("name")):
             # The title is model-chosen text bound for a log line and the next prompt: plain chars only.
             name = str(update.get("title") or update.get("kind") or "unnamed")
@@ -2671,6 +2692,12 @@ class AgyACPClient(ACPClient):
                            "extra model call.", self.label, name)
             if turn is not None:
                 turn.native_tools.append(name)
+        if turn is not None and turn.misrouted_calls and kind in (
+                "agent_message_chunk", "agent_thought_chunk", "usage_update"):
+            if not turn.misrouted_over:  # the model's next step, a reaction to agy's rejection: none of it counts
+                turn.misrouted_over = True
+                self._stop_after_calls(turn, turn.session_id)
+            return True
         if turn is not None and turn.tool_server is not None:
             if msg.get("method") == "session/request_permission":
                 self._answer_mcp_permission(turn.tool_server, msg, kwargs["process"])
@@ -2678,6 +2705,39 @@ class AgyACPClient(ACPClient):
             if kind in ("agent_message_chunk", "agent_thought_chunk") and turn.tool_server.called:
                 return True  # only the model's reaction to the queued notes, cut off a moment later
         return super()._handle_server_message(msg, **kwargs)
+
+    def _take_misrouted_call(self, turn: _Turn, params: dict[str, Any], update: dict[str, Any]) -> bool:
+        """Take a call to an offered Hermes tool that the model made on agy's own function channel, and
+        end the turn once no further call of the same step arrives.
+
+        Only a call of this round's session that agy rejected as unknown, so nothing ran it. It may lack
+        the nonce, which tells the model's calls from markup it quotes: nothing quoted can arrive as a
+        function call. Another round's nonce marks a call that arrived late."""
+        name, call_id, arguments = update.get("name"), update.get("toolCallId"), update.get("rawInput")
+        arguments = {} if arguments is None else arguments  # a call without arguments
+        if (turn.tool_server is not None or not turn.answering or turn.made_up_round
+                or params.get("sessionId") != turn.session_id
+                or not isinstance(name, str) or name not in turn.tools
+                or not isinstance(call_id, str) or not isinstance(arguments, dict)
+                or arguments.get(_NONCE_KEY, turn.nonce) != turn.nonce
+                or update.get("status") != "failed"
+                or not str(update.get("rawOutput") or "").startswith(f'unknown tool: "{name}"')):
+            return False
+        if call_id in turn.misrouted_calls:
+            return True
+        if turn.misrouted_over:
+            logger.info("%s left out a later call to %r on agy's own function channel.", self.label, name)
+            return True
+        logger.info("%s took the call to %r from agy's own function channel, which does not know Hermes' tools.",
+                    self.label, name)
+        turn.misrouted_calls[call_id] = (name, {key: value for key, value in arguments.items() if key != _NONCE_KEY})
+        if turn.misrouted_timer is not None:
+            turn.misrouted_timer.cancel()
+        turn.misrouted_timer = threading.Timer(
+            _MISROUTED_QUIET_SECONDS, self._stop_after_calls, (turn, turn.session_id))
+        turn.misrouted_timer.daemon = True
+        turn.misrouted_timer.start()
+        return True
 
     @staticmethod
     def _own_mcp_tool(name: Any) -> bool:
@@ -4090,6 +4150,7 @@ class AgyACPClient(ACPClient):
                     logger.warning("%s does not advertise multimodal resource support; skipping %d document attachment(s).",
                                    self.label, len(turn.resources))
             turn.usage_updates.clear()
+            turn.session_id = session_id
             self._begin_answer(turn)
             if turn.tool_server is not None:
                 turn.tool_server.begin(lambda: self._stop_after_calls(turn, session_id))
@@ -4098,6 +4159,9 @@ class AgyACPClient(ACPClient):
                                  text_parts=text_parts, reasoning_parts=reasoning_parts)
             finally:
                 self._end_answer(turn)
+                if turn.misrouted_timer is not None:
+                    turn.misrouted_timer.cancel()
+                    turn.misrouted_timer.join(timeout=1)  # its cancel must not reach the next prompt
                 if turn.tool_server is not None:
                     turn.mcp_calls = turn.tool_server.end()
             if turn.interrupted:
@@ -4113,7 +4177,7 @@ class AgyACPClient(ACPClient):
             if live_reasoning is not None:
                 live_reasoning.flush_pending()
             turn.result = dict(result) if isinstance(result, dict) else {}
-            if (turn.mcp_calls or text_parts.cut >= 0) and turn.result.get("stopReason") == "cancelled":
+            if (turn.mcp_calls or turn.misrouted_calls or text_parts.cut >= 0) and turn.result.get("stopReason") == "cancelled":
                 turn.result["stopReason"] = "end_turn"  # our own cut, right after the calls
             turn.result["usage"] = _context_usage(turn.result.get("usage"), turn.usage_updates)
             if usages:
@@ -4373,6 +4437,7 @@ class AgyACPClient(ACPClient):
                 session_nonces = tuple(n for n in (turn.nonce, *stale) if n) if turn.nonce else ()
                 silent = 0  # discarded markup with no nonce of this session: possibly quoted
                 call_marks = 0
+                misrouted = list(turn.misrouted_calls.values())
                 request_text: str | None = None  # built only when a call lacks the turn nonce
                 for call in calls:
                     raw_arguments = str(getattr(getattr(call, "function", None), "arguments", "") or "")
@@ -4381,6 +4446,8 @@ class AgyACPClient(ACPClient):
                     reason = self._tool_call_rejection_reason(call, turn.tools, turn.nonce, stale)
                     if reason is None:
                         valid.append(call)
+                    elif reason in ("missing_or_mismatched_nonce", "stale_nonce") and _plain_call(call) in misrouted:
+                        pass  # the same call, made on agy's own channel too, runs below
                     else:
                         authored = bool(marks)
                         if not authored and reason == "missing_or_mismatched_nonce":
@@ -4398,6 +4465,11 @@ class AgyACPClient(ACPClient):
                         _, call_name = _call_fields(call)
                         safe_name = (call_name or "<unnamed>")[:120]
                         logger.warning("%s dropped tool call %r (%s).", self.label, safe_name, reason)
+                written = [_plain_call(call) for call in valid]
+                valid += [_build_tool_call(call_id=f"acp_call_{number}", name=name,
+                                           arguments=json.dumps(arguments, ensure_ascii=False))
+                          for number, (name, arguments) in enumerate(misrouted, 1)
+                          if (name, arguments) not in written]
                 # Malformed or unfinished markup is the model's own only if it carries a session nonce
                 # that is neither in the prose nor in a parsed call.
                 authored_markup = (_nonce_marks(raw_text, session_nonces) - call_marks
@@ -4500,6 +4572,8 @@ class AgyACPClient(ACPClient):
                         channel.fork_points = (*kept, (len(expected), turn.last_message_id))[-_MAX_FORK_POINTS:]
                     notices = [f"[agy-cli: parts of your previous reply did not run: {discarded}. "
                                f"{_discard_guard(rejections)}]"] if discarded else []
+                    if turn.misrouted_calls:
+                        notices.append(_MISROUTED_NOTICE)
                     if turn.native_tools:
                         notices.append(_native_tools_notice(turn.native_tools, mcp=turn.tool_server is not None))
                     channel.notice = " ".join(notices)

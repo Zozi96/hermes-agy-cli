@@ -1857,6 +1857,75 @@ class AgainstFakeAgent(unittest.TestCase):
         self.assertIn(f"Result of Hermes tool skills_list (call id {call3}):\nthird-result", prompts[3])
         self.assertNotIn("first-result", prompts[3])
 
+    def _misrouted_round(self, content, *, stream=False, scope="misrouted"):
+        """One round whose Hermes calls went to agy's own function channel: (tool calls, text, usage, log lines)."""
+        with self.assertLogs(m.logger, level="INFO") as logs:
+            reply = self.client.chat.completions.create(
+                model="gemini-4-neon", messages=[{"role": "user", "content": content}], tools=self._tools(),
+                timeout=5, agy_session_scope=scope, stream=stream)
+            if not stream:
+                message = reply.choices[0].message
+                self.assertEqual(reply.choices[0].finish_reason, "tool_calls")
+                text = (message.content or "") + (getattr(message, "reasoning_content", None) or "")
+                return reply, message.tool_calls, text, reply.usage, logs.output
+            chunks = list(reply)
+        deltas = [chunk.choices[0].delta for chunk in chunks if chunk.choices]
+        text = "".join((d.content or "") + (d.reasoning_content or "") for d in deltas)
+        return None, next(d.tool_calls for d in deltas if d.tool_calls), text, chunks[-1].usage, logs.output
+
+    def test_hermes_calls_on_agys_own_channel_run_without_a_second_model_call(self):
+        for case in ("", "WITHOUT_NONCE", "WITH_TEXT", "TEXT_NO_NONCE", "SENT_TWICE", "SECOND_STEP", "SECOND_STEP USAGE_FIRST"):
+            case = f"MISROUTED {case}"
+            for stream in (False, True):
+                with self.subTest(case=case, stream=stream):
+                    _, calls, text, usage, logs = self._misrouted_round(case, stream=stream, scope=f"{case} {stream}")
+                    self.assertEqual([(c.function.name, json.loads(c.function.arguments)) for c in calls],
+                                     [("skills_list", {"n": 1}), ("skills_list", {"n": 2})])
+                    self.assertEqual(len({c.id for c in calls}), 2)
+                    self.assertEqual(text, "", "agy's reaction to its own rejection is not part of the reply")
+                    self.assertEqual(usage.prompt_tokens, 1093 if "USAGE_FIRST" in case else 993, "the context, once")
+                    self.assertFalse(any("extra model call" in line for line in logs), logs)
+
+    def test_the_round_after_misrouted_calls_goes_on_in_the_same_session(self):
+        log = Path(self.tmp) / "prompts.jsonl"
+        os.environ["FAKE_AGY_PROMPT_LOG"] = str(log)
+        completion, calls, *_ = self._misrouted_round("MISROUTED")
+        messages = [{"role": "user", "content": "MISROUTED"}, self._assistant_row(completion),
+                    *({"role": "tool", "tool_call_id": call.id, "content": f"result {n}"} for n, call in enumerate(calls, 1))]
+        kwargs = {"model": "gemini-4-neon", "tools": self._tools(), "timeout": 60, "agy_session_scope": "misrouted"}
+        answer = self.client.chat.completions.create(messages=messages, **kwargs)
+        messages += [{"role": "assistant", "content": answer.choices[0].message.content}, {"role": "user", "content": "next"}]
+        self.client.chat.completions.create(messages=messages, **kwargs)
+        prompts = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(len(prompts), 3)
+        self.assertIn("Continue the same Hermes request", prompts[1])
+        self.assertIn("Hermes ran them anyway", prompts[1])
+        self.assertIn("result 1", prompts[1])
+        self.assertIn("result 2", prompts[1])
+        self.assertNotIn("Hermes ran them anyway", prompts[2])
+
+    def test_misrouted_calls_without_arguments_or_beside_a_native_tool_run_too(self):
+        _, calls, *_ = self._misrouted_round("MISROUTED NO_ARGUMENTS", scope="bare")
+        self.assertEqual([c.function.arguments for c in calls], ["{}", "{}"])
+        _, calls, _, _, logs = self._misrouted_round("MISROUTED NATIVE_TOO")
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(sum("extra model call" in line for line in logs), 1, logs)
+        self.assertIn("native Antigravity tools (Run manage_task)", self.client._idle.notice)
+
+    def test_a_call_that_ran_from_agys_channel_is_not_also_reported_as_dropped(self):
+        self._misrouted_round("MISROUTED TEXT_NO_NONCE")
+        notice = self.client._idle.notice
+        self.assertIn("Hermes ran them anyway", notice)
+        self.assertNotIn("did not run", notice)
+
+    def test_only_this_rounds_rejected_calls_to_offered_tools_are_taken_from_agys_channel(self):
+        for case in ("UNOFFERED", "ALREADY_RAN", "OTHER_ERROR", "OLD_NONCE", "OTHER_SESSION"):
+            case = f"MISROUTED {case}"
+            with self.subTest(case=case):
+                _, calls, _, _, logs = self._misrouted_round(case, scope=case)
+                self.assertEqual([c.id for c in calls], ["retried"])
+                self.assertEqual(sum("extra model call" in line for line in logs), 2, logs)
+
     def test_native_agy_tool_is_logged_and_the_next_round_is_told_once(self):
         log = Path(self.tmp) / "prompts.jsonl"
         os.environ["FAKE_AGY_PROMPT_LOG"] = str(log)
@@ -4464,6 +4533,20 @@ class CrossProcessParking(unittest.TestCase):
         self._interrupted("RUN_ON SLOW_CANCEL", stream_close=False,
                           ready=lambda client: any(turn.made_up_round for turn in client._answering))
         self.assertFalse(self._record_path().exists())
+
+    def test_an_interrupt_before_misrouted_calls_are_handed_over_runs_none_of_them(self):
+        with mock.patch.object(m, "_MISROUTED_QUIET_SECONDS", 30):
+            messages, kwargs = self._interrupted("MISROUTED", stream_close=False,
+                                                 ready=lambda client: any(turn.misrouted_calls for turn in client._answering))
+        client = self._client()
+        self.addCleanup(client.close)
+        client.chat.completions.create(messages=[
+            *messages, {"role": "assistant", "content": "Operation interrupted.", "finish_reason": "interrupted"},
+            {"role": "user", "content": "do this instead"}], **kwargs)
+        prompts = self._prompts()
+        self.assertEqual(len(prompts), 2)
+        self.assertIn(m._INTERRUPTED_NOTICE, prompts[1])
+        self.assertNotIn("Hermes ran them anyway", prompts[1])
 
     def test_the_round_after_an_interrupt_continues_the_same_session(self):
         for name, prompt, stream_close, kept in (
