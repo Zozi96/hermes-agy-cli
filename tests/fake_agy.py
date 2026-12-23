@@ -37,6 +37,7 @@ call as text, ``WITHOUT_NONCE`` and ``NO_ARGUMENTS`` leave those out, ``SENT_TWI
 opening with a thought or, with ``USAGE_FIRST``, with its usage.
 Calls Hermes must not take, retried as text without waiting: ``UNOFFERED``, ``ALREADY_RAN``, ``OTHER_ERROR``,
 ``OLD_NONCE`` and ``OTHER_SESSION``.
+``BATCHED_CALL`` calls ``skills_list`` and, in one ``tool_call``, three deferred tools.
 ``FAKE_AGY_LOAD_REPLAY=1`` replays a native ``tool_call`` update while answering ``session/load``.
 """
 
@@ -760,6 +761,11 @@ for line in sys.stdin:
             call = tool_call("skills_list", {}, "stale_1", include_nonce=False)
             call["function"]["arguments"] = json.dumps({"_agy_nonce": previous_nonce or "0000"})
             reply = xml_call(call)
+        elif "BATCHED_CALL" in text:
+            reply = xml_call(tool_call("skills_list", {}, "alone")) + xml_call(tool_call("tool_call", {"calls": [
+                {"name": "session_search", "arguments": {"query": query}} for query in ("a", "b", "c")]}, "batch"))
+            if "THEN_ONE_MORE" in text:
+                reply += xml_call(tool_call("skills_list", {}, "one_more"))
         elif "CALL_TOOL" in text:
             reply = xml_call(tool_call("skills_list", {}))
         elif "CALL_CODE" in text or "BARE_CODE" in text:

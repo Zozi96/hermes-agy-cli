@@ -1211,6 +1211,20 @@ def _mark_capped(call: Any, dropped: int) -> None:
             setattr(call, key, tagged)
 
 
+def _split_batched_calls(calls: list[Any]) -> list[Any]:
+    """Split a ``tool_call`` that batches several deferred tools into one call per tool, as Hermes would.
+
+    Hermes does it after the turn and gives each added call an id of its own, so the results would not
+    answer the parked calls and the next round would start a fresh session and resend everything."""
+    try:
+        from agent.tool_call_batches import expand_local_tool_batches
+    except ImportError:  # an older Hermes, which runs the batch as one call
+        return calls
+    return [call if any(call is own for own in calls) else _build_tool_call(
+                call_id=_call_fields(call)[0], name=call.function.name, arguments=call.function.arguments)
+            for call in expand_local_tool_batches(calls)]
+
+
 def _uniquify_call_ids(calls: list[Any], messages: Any) -> None:
     """Rename a call id the transcript already used to ``<id>_d<n>``, as Hermes would.
 
@@ -1270,7 +1284,8 @@ def _project_tool_results(messages: Any, *, with_arguments: bool = False) -> lis
 
     *with_arguments* also names each call's arguments (see :func:`_arguments_summary`): a fresh
     session holds none of the model's earlier calls, so without them a ``read_file`` result does not
-    say which file it is. A continued session already holds the calls and gets the short label.
+    say which file it is. A continued session already holds the calls and gets the short label, except
+    for ``tool_call``: one that batched several tools was split, and agy never saw the ids of its parts.
     """
     rows = [m for m in (messages or []) if isinstance(m, dict)]
     calls: dict[str, tuple[str, Any]] = {}
@@ -1286,10 +1301,10 @@ def _project_tool_results(messages: Any, *, with_arguments: bool = False) -> lis
             if call_id in calls:
                 answered[index] = calls[call_id]
     summaries: dict[int, str] = {}
-    budget = _ARGUMENT_SUMMARIES_TOTAL_CHARS if with_arguments else 0
+    budget = _ARGUMENT_SUMMARIES_TOTAL_CHARS
     for index in sorted(answered, reverse=True):
-        if budget <= 0:
-            break
+        if not with_arguments and answered[index][0] != "tool_call":
+            continue
         summary = _arguments_summary(answered[index][1])
         if len(summary) > budget:
             break
@@ -4511,11 +4526,12 @@ class AgyACPClient(ACPClient):
                     turn.envelope_cut = False
                     continue
                 limit = max_tool_calls()
-                if len(valid) > limit:
-                    dropped = len(valid) - limit
+                dropped = max(0, len(valid) - limit)
+                if dropped:
                     logger.warning("%s ran the first %d of %d tool calls in one reply; dropped %d (limit %d).",
                                    self.label, limit, len(valid), dropped, limit)
-                    valid = valid[:limit]
+                valid = _split_batched_calls(valid[:limit])
+                if dropped:
                     _mark_capped(valid[-1], dropped)
                 message.tool_calls = valid
                 _uniquify_call_ids(valid, full_messages)

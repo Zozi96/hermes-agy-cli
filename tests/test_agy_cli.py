@@ -1881,6 +1881,55 @@ class AgainstFakeAgent(unittest.TestCase):
         self.assertIn(f"Result of Hermes tool skills_list (call id {call3}):\nthird-result", prompts[3])
         self.assertNotIn("first-result", prompts[3])
 
+    def test_a_batch_of_deferred_tools_continues_in_the_same_session(self):
+        try:
+            from agent.tool_call_batches import expand_local_tool_batches
+        except ImportError:
+            self.skipTest("this Hermes does not split batches")
+        log = Path(self.tmp) / "prompts.jsonl"
+        os.environ["FAKE_AGY_PROMPT_LOG"] = str(log)
+        tools = [*self._tools(), {"type": "function", "function": {"name": "tool_call", "description": "x"}}]
+        for stream in (False, True):
+            with self.subTest(stream=stream):
+                log.unlink(missing_ok=True)
+                kwargs = {"model": "gemini-4-neon", "tools": tools, "timeout": 60, "agy_session_scope": f"batch {stream}"}
+                messages = [{"role": "user", "content": "BATCHED_CALL"}]
+                reply = self.client.chat.completions.create(messages=messages, stream=stream, **kwargs)
+                calls = ([call for chunk in reply for choice in chunk.choices for call in choice.delta.tool_calls or []]
+                         if stream else reply.choices[0].message.tool_calls)
+                # What Hermes stores and answers: its own split of the calls it was given.
+                calls = expand_local_tool_batches([
+                    m._build_tool_call(call_id=c.id, name=c.function.name, arguments=c.function.arguments) for c in calls])
+                self.assertEqual([json.loads(c.function.arguments).get("calls") for c in calls], [
+                    None, *([{"name": "session_search", "arguments": {"query": query}}] for query in "abc")])
+                messages += [
+                    {"role": "assistant", "content": "", "tool_calls": [
+                        {"id": c.id, "type": "function", "function": {"name": c.function.name, "arguments": c.function.arguments}}
+                        for c in calls]},
+                    *({"role": "tool", "tool_call_id": c.id, "content": f"result {n}"} for n, c in enumerate(calls))]
+                self.client.chat.completions.create(messages=messages, **kwargs)
+                prompts = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+                self.assertEqual(len(prompts), 2)
+                self.assertIn("Continue the same Hermes request", prompts[1])
+                self.assertIn(f"(call id {calls[0].id}):\nresult 0", prompts[1])
+                # agy wrote one call: each result has to say which of its tools it belongs to.
+                for n, query in enumerate("abc", 1):
+                    self.assertRegex(prompts[1], rf'called with .*"query": "{query}".*:\nresult {n}')
+
+    def test_the_call_limit_is_reported_after_the_last_part_of_a_batch(self):
+        try:
+            import agent.tool_call_batches  # noqa: F401
+        except ImportError:
+            self.skipTest("this Hermes does not split batches")
+        os.environ["HERMES_AGY_ACP_MAX_TOOL_CALLS"] = "2"
+        self.addCleanup(os.environ.pop, "HERMES_AGY_ACP_MAX_TOOL_CALLS", None)
+        tools = [*self._tools(), {"type": "function", "function": {"name": "tool_call", "description": "x"}}]
+        calls = self.client.chat.completions.create(
+            messages=[{"role": "user", "content": "BATCHED_CALL THEN_ONE_MORE"}], tools=tools,
+            model="gemini-4-neon", timeout=60).choices[0].message.tool_calls
+        self.assertEqual(len(calls), 4)
+        self.assertEqual([bool(m._CAP_ID.search(call.id)) for call in calls], [False, False, False, True])
+
     def _misrouted_round(self, content, *, stream=False, scope="misrouted"):
         """One round whose Hermes calls went to agy's own function channel: (tool calls, text, usage, log lines)."""
         with self.assertLogs(m.logger, level="INFO") as logs:
