@@ -6,7 +6,7 @@
 
 A [Hermes Agent](https://github.com/NousResearch/hermes-agent) model-provider plugin that runs Google Antigravity through its CLI. Hermes talks to `agy acp` over the Agent Client Protocol on stdin/stdout. The CLI's own login (`agy login`) supplies the account, so you need no API key.
 
-Works on Windows, Linux and macOS. Requires Hermes 1.0.0 or later.
+Works on Windows, Linux and macOS. Requires Hermes 0.22.6 or later.
 
 ## Install
 
@@ -110,6 +110,19 @@ Set them where the Hermes backend runs (its `.env` or service environment). A sh
 - Hermes receives the token usage agy reports for each prompt, and caches the live context window `size` reported in `usage_update` per model/HOME (cleared on `/model --refresh` / `invalidate_catalog_cache()`, falling back to static limits otherwise). When agy calls the model several times inside one prompt, the prompt tokens are those of the last call (the real context size), not the sum. Also, `classify_api_error` maps cancellation, overflow, auth and retryable/non-retryable quota errors (`non_retryable_quota_exceeded`, `third-party quota reached`, `out of ai credits`, `quota reached`, `5-hour usage limit`, attaching cached reset timestamps when available).
 - agy keeps only the first ~191 KB of a single prompt and replaces the rest with `<truncated N bytes>`, which drops the newest messages of a long conversation. Prompts over 180 KB therefore go out as consecutive messages in the same agy session: each early part asks the model to reply `ACK n`, and the last part asks it to answer the whole request. The `ACK` parts run at `thought_level` low whatever effort is configured, and the configured level (or the session default) is restored for the last part. Each early part must be answered with exactly its own `ACK n` (`ACK 1` does not match `ACK 10`); a missed part is resent once, and a second miss stops the request with an error instead of answering with the middle of it missing. Each extra part costs one short model call; reported prompt tokens are the final part's whole prompt (the real context size), while output and reasoning tokens are summed across parts. What the `ACK` parts used goes to the log only (`ACK prompt(s) used N prompt tokens`). The truncation applies to the whole prompt, so several text blocks or embedded `resource` blocks in one message do not avoid it (checked against agy 1.5.32). Because 1M-context conversations can grow large before default compaction fires, routing `auxiliary.background_review` to a lightweight model (and setting a lower `compression.threshold` if desired) avoids large multi-part ACK resends in background review forks.
 - agy's `inputTokens` counts only the uncached part of the prompt, so the plugin reports `inputTokens + cachedReadTokens + cachedWriteTokens` as Hermes' prompt tokens; otherwise Hermes would under-read the context and compress late.
+
+## Disclosure
+
+What this plugin does, so you can decide before installing:
+
+- It spawns `agy acp` as a long-lived child process of Hermes. Between turns of one conversation the process and its ACP session stay parked for up to 30 minutes (`HERMES_AGY_ACP_IDLE_SECONDS`) so the next turn can reuse them instead of resending the transcript.
+- Prompts, conversation context and tool results are sent to Google through `agy`, and usage counts against the Antigravity/Gemini subscription of the account `agy` is signed in to.
+- The plugin never reads, copies or stores agy's credential or token files. Authentication is agy's own CLI login (`agy login`); the plugin holds no API key and no OAuth token.
+- The agy child runs with your real `HOME`, because that is where agy keeps its login, with Hermes provider and tool secrets scrubbed from the child's environment.
+- agy-native tools and direct ACP file and permission requests are refused. Tool work goes only through Hermes' own approval-gated tools: via the nonce-tagged `<tool_call>` bridge described above, or, with the opt-in `HERMES_AGY_ACP_MCP_TOOLS=1`, via a small MCP server the plugin itself runs for that session — it listens on `127.0.0.1` only, answers only requests carrying a random per-session token, and Hermes still executes and approves every call.
+- The plugin has no telemetry of its own and makes no network calls of its own; all traffic is agy's.
+- Google restricts third-party use of personal Antigravity accounts under the Antigravity terms. Check your account's terms before using this plugin.
+- This plugin is not affiliated with or endorsed by Google.
 
 ## Name
 
